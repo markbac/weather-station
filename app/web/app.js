@@ -190,10 +190,36 @@ pages.forecast = async () => {
 };
 
 // ---- History
-let hRange = { days: 1, end: null };
+let hRange = { days: 1, end: null }, hAir = "index";
+const AIR_VIEWS = {
+  index: ["Index", "European index, the lower the better: under 40 is fair or better, over 60 is poor", [["european_aqi", "Index", 6]]],
+  pollutants: ["Pollutants", "µg/m³", [["pm2_5", "PM2.5", 2], ["pm10", "PM10", 4], ["nitrogen_dioxide", "Nitrogen dioxide", 7], ["ozone", "Ozone", 1]]],
+  pollen: ["Pollen", "Grains per m³", [["grass_pollen", "Grass", 6], ["birch_pollen", "Birch", 4], ["alder_pollen", "Alder", 2], ["mugwort_pollen", "Mugwort", 7], ["ragweed_pollen", "Ragweed", 5], ["olive_pollen", "Olive", 3]]],
+};
+/** Air quality and pollen for the chosen range. */
+function airHistory(d, base, started) {
+  const box = h("div");
+  const draw = () => {
+    const [title, sub, keys] = AIR_VIEWS[hAir];
+    box.replaceChildren(chips(Object.entries(AIR_VIEWS).map(([k, v]) => [k, v[0]]), hAir, (k) => { hAir = k; draw(); }),
+      timeChart({ ...base, group: "air", daily: d.daily, title: hAir === "index" ? "Air quality" : title, sub: sub + (d.daily ? ". Highest each day" : ""), fmt: num(0, ""), min: 0, least: hAir === "index" ? 60 : 10, height: 220,
+        series: keys.map(([k, name, c]) => ({ name, color: C(c), step: d.daily ? DAY : 3600, pts: d.time.map((t, i) => [t, d.values[k][i]]) })) }));
+  };
+  draw();
+  return section("Air quality and pollen", box, h("p", { class: "small muted", style: "margin-top:6px" }, `Modelled for your area, not measured by your station.${started(d.first)}`));
+}
+/** Weather warnings seen in the chosen range. */
+function warningHistory(d, started) {
+  const when = (t) => dt(t, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  return section("Weather warnings", h("div", { class: "card" }, d.items.length ? d.items.map((w) => h("details", { class: "warned " + w.level },
+    h("summary", null, h("b", null, w.title), h("div", { class: "small muted" }, `Seen from ${when(w.first)} to ${when(w.last)}`)), h("p", null, w.text || "No more details were given."),
+    w.link && h("p", null, h("a", { href: w.link, rel: "noreferrer" }, "Met Office")))) : h("p", { class: "muted" }, "None were seen in this range.")),
+  h("p", { class: "small muted", style: "margin-top:6px" }, `From the Met Office, for your region.${started(d.since)}`));
+}
 pages.history = async () => {
   const now = Math.floor(Date.now() / 1000), to = hRange.end ? Math.min(hRange.end, now) : now, want = hRange.from ?? (hRange.days ? to - hRange.days * DAY : 0);
-  const d = await api(`history?from=${Math.max(0, Math.floor(want))}&to=${Math.ceil(to)}`);
+  const range = `?from=${Math.max(0, Math.floor(want))}&to=${Math.ceil(to)}`, optional = (p) => api(p).catch(() => null);
+  const [d, air, warned] = await Promise.all([api("history" + range), optional("air" + range), optional("warnings" + range)]);
   const iso = (t) => new Date(t * 1000).toLocaleDateString("en-CA");
   const go = (r) => { hRange = r; render(); }, a = Math.max(want, d.first || want), daily = d.step === DAY, c = (...k) => column(d, ...k);
   const base = { from: a, to, group: "h", daily, onzoom: (x, y) => go({ from: Math.floor(x), end: Math.ceil(y) }) }, st = d.step, since = d.detail ? longDay(iso(d.detail), true) : "today";
@@ -202,6 +228,7 @@ pages.history = async () => {
   const f1 = h("input", { type: "date", value: iso(a), max: iso(now), min: iso(d.first || a), "aria-label": "From" }), f2 = h("input", { type: "date", value: iso(to), max: iso(now), min: iso(d.first || a), "aria-label": "To" });
   const custom = () => { const x = new Date(f1.value + "T00:00") / 1000, y = new Date(f2.value + "T00:00") / 1000; if (x && y && y >= x) go({ from: x, end: midnight(y + 30 * 3600) }); };
   f1.onchange = f2.onchange = custom;
+  const started = (t) => (none(t) ? " Nothing has been collected yet." : t > a + DAY ? ` Collected since ${longDay(iso(t), true)}.` : "");
   let run = 0;
   const gathered = c("rain").map(([t, x]) => [t, (run += x || 0)]);
   return [
@@ -226,6 +253,8 @@ pages.history = async () => {
       timeChart({ ...base, title: "Sunlight", sub: daily ? "Average over 24 hours, W/m²" : "W/m²", fmt: num(0, " W/m²"), min: 0, least: 50, series: [{ name: "Sunlight", color: col.solar, type: "area", step: st, pts: c("solar") }] }),
       timeChart({ ...base, title: "UV index", sub: "Highest in each period", fmt: num(1, ""), min: 0, least: 2, series: [{ name: "UV", color: col.uv, type: "area", step: st, pts: c("uv") }] }),
       sum(v("strikes")) > 0 && timeChart({ ...base, title: "Lightning", sub: "Strikes detected within about 40 km", fmt: num(0, ""), min: 0, least: 3, series: [{ name: "Strikes", color: col.bolt, type: "bar", step: st, pts: c("strikes") }] })),
+    air ? airHistory(air, base, started) : section("Air quality and pollen", h("p", { class: "muted" }, "This couldn't be loaded.")),
+    warned ? warningHistory(warned, started) : section("Weather warnings", h("p", { class: "muted" }, "This couldn't be loaded.")),
   ];
 };
 

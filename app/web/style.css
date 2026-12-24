@@ -145,3 +145,10 @@ tr.best td { font-weight: 650; }
   .card { padding: 13px; } .hbar { grid-template-columns: 100px 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.warned { border-left: 5px solid var(--axis); padding: 2px 0 2px 12px; }
+.warned + .warned { margin-top: 12px; }
+.warned.yellow { border-color: #e8c400; }
+.warned.amber { border-color: #f08a00; }
+.warned.red { border-color: #d32f2f; }
+.warned summary { cursor: pointer; padding: 4px 0; }
+.warned p { margin: 6px 0; }

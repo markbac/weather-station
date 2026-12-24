@@ -7,6 +7,8 @@ Live readings from the Tempest, a forecast corrected with the station's own hist
 - Hourly history from August 2026 was imported from Home Assistant with `tools/import_ha.py`.
 - Forecasts, past forecasts, air quality and the 1991 to 2020 climate come from Open-Meteo (free, no key). It is sent the
   position rounded to 0.1 degree, about 10 km. Warnings come from the Met Office's public feed for the region.
+- Air quality and pollen (hourly) and every weather warning are kept from 24 December 2026 on. Air quality is modelled for
+  the area, not measured here.
 - `data/weather.db` holds everything. A copy is made nightly in `data/backup`, the last seven kept, on the same disk.
 - Read only, with no login. Keep it on the home network.
 
@@ -25,6 +27,13 @@ with the more accurate ones counting for more. The next few hours also start fro
 scores this by replaying each past day with only what was known beforehand.
 
 Temperature normals are moved, and rain normals scaled, by the difference between the station and ERA5 on shared days.
+
+## For other displays
+
+- `/api/air`: air quality and pollen, the past 7 days and next 4. `?from=&to=` (Unix seconds) for other ranges; over 31 days
+  gives each day's highest. `forecastFrom` is where the forecast starts, and `fields` has names, units and band limits.
+- `/api/warnings`: warnings in force, worst first. `?area=` filters by a word in the text, `?from=&to=` gives past ones.
+- `/api/now` and `/api/forecast`: everything on the Now and Forecast pages.
 
 ## Develop
 
