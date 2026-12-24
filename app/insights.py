@@ -9,6 +9,7 @@ import time
 from datetime import timedelta
 
 from calc import compass, mean, tendency
+from radar import outlook, words
 from sources import MODELS
 
 ORDER = {"warn": 0, "watch": 1, "good": 2, "info": 3}
@@ -62,19 +63,20 @@ class Insights:
 
     # ---- the next hours
     def rain(self, now, ahead):
-        n, _ = self.store.get("nowcast")
-        soon = [(x, y) for x, y in zip(n["time"], n["rain"], strict=True) if x + 900 > time.time()] if n else []
+        n, secs = self.store.get("nowcast")[0], int(time.time())
+        soon = [(x, y) for x, y in zip(n["time"], n["rain"], strict=True) if x + 900 > secs] if n else []
+        o = outlook(secs, now["raining"], self.store.get("radar")[0], n)
         if now["raining"]:
-            stop = next((x for x, y in soon if not y), None)
+            stop = o["stop"]
             self.add("info", "rain", "It's raining", f"Falling at {now['rain_rate']:.1f} mm an hour, "
                      f"{now['rain_today'] or 0:.1f} mm so far today. "
-                     + (f"It should ease by about {self.clock(max(stop, int(time.time())))}." if stop else
-                        "No break is forecast in the next few hours."), "forecast")
+                     + (f"It should ease by about {self.clock(stop)}." if stop else
+                        "No break is in sight." if o["source"] else ""), "rain")
             return
-        start = next((x for x, y in soon if y and y >= 0.1), None)
-        if start:
-            self.add("watch", "rain", f"Rain due about {self.clock(max(start, int(time.time())))}",
-                     f"About {sum(y or 0 for _, y in soon):.1f} mm is forecast over the next four hours.", "forecast")
+        if o["start"]:
+            how = "Seen on the radar, moving this way. " if o["source"] == "radar" else ""
+            self.add("watch", "rain", words(o, self.clock),
+                     f"{how}About {sum(y or 0 for _, y in soon):.1f} mm is forecast over the next four hours.", "rain")
             return
         wet = next((h for h in ahead if (h["rain"] or 0) >= 0.2 or (h["pop"] or 0) >= 60), None)
         if wet:

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rain radar</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/leaflet/leaflet.css">
+<link rel="stylesheet" href="/radar.css">
+</head>
+<body>
+<div id="map" role="application" aria-label="Rain radar map"></div>
+<div id="says" role="status">Loading the radar…</div>
+<div id="bar"><button id="play" type="button" aria-label="Pause">❚❚</button><input id="when" type="range" min="0" max="0" value="0" aria-label="Time"><span id="time"></span></div>
+<script src="/leaflet/leaflet.js"></script>
+<script src="/radar.js"></script>
+</body>
+</html>

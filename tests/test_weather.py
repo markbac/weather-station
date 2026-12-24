@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 sys.path[:0] = [str(Path(__file__).parent.parent / "app"), str(Path(__file__).parent.parent / "tools")]
 import calc  # noqa: E402
+import radar  # noqa: E402
 from analysis import Analysis  # noqa: E402
 from server import App  # noqa: E402
 from sources import Sources, order, read_warning, shift_back  # noqa: E402
@@ -21,7 +22,7 @@ OBS = [1796371229, 0.12, 0.44, 0.71, 113, 15, 1027.34, 7.33, 94.74, 161, 0.0, 1,
 
 
 def cfg(**k):
-    return SimpleNamespace(**{"lat": 51.5, "lon": -0.1, "elevation": 20, "tz": ZoneInfo("Europe/London"), "token": "",
+    return SimpleNamespace(**{"here": (51.5, -0.1), "lat": 51.5, "lon": -0.1, "elevation": 20, "tz": ZoneInfo("Europe/London"), "token": "",
                               "tz_name": "Europe/London", "score_days": 180, "warnings_region": "", **k})
 
 
@@ -292,6 +293,106 @@ class Findings(Base):
         self.assertIsNone(a.forecast())
         a.report(0)
         a.history(0, 10**6)
+
+
+def blobs(shift, level=3):
+    """Showers of different shapes, moved by (cells east, cells south)."""
+    g = bytearray(radar.SIDE ** 2)
+    for cx, cy, rx, ry in ((50, 78, 9, 5), (40, 50, 6, 11), (70, 110, 14, 4), (100, 60, 5, 5), (90, 95, 4, 9)):
+        for y in range(radar.SIDE):
+            for x in range(radar.SIDE):
+                if ((x - cx - shift[0]) / rx) ** 2 + ((y - cy - shift[1]) / ry) ** 2 <= 1:
+                    g[y * radar.SIDE + x] = level
+    return bytes(g)
+
+
+def png(w, h, px, kind=6):
+    import struct
+    import zlib
+    chunk = lambda k, b: struct.pack(">I", len(b)) + k + b + struct.pack(">I", zlib.crc32(k + b))  # noqa: E731
+    raw = b"".join(b"\0" + bytes(v for p in px[y * w:(y + 1) * w] for v in p) for y in range(h))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, kind, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+class Rain(Base):
+    NOW = 1798000200  # on a quarter hour
+
+    def dry(self, **k):
+        t = self.NOW // 900 * 900
+        return {"time": [t + i * 900 for i in range(17)], "rain": [k.get(f"q{i}", 0) for i in range(17)]}
+
+    def test_motion_and_arrival(self):
+        frames = [(self.NOW - 1800 + i * 600, blobs((4 * i, 0))) for i in range(4)]  # east, 4 cells in ten minutes
+        r = radar.read(frames, 53)
+        self.assertEqual(r["from"], 270)
+        self.assertAlmostEqual(r["speed"], 4 * 6 * radar.cell_km(53), delta=4)
+        # The nearest edge is at 50 + 9 + 12 = 71, so 9 cells away: about 22 minutes.
+        o = radar.outlook(self.NOW, False, r, self.dry())
+        self.assertEqual((o["source"], o["level"]), ("radar", 3))
+        self.assertAlmostEqual((o["start"] - self.NOW) / 60, 22, delta=6)
+        self.assertGreater(o["stop"], o["start"] + 1200)
+        self.assertTrue(radar.words(o, str).startswith("Rain in about 2"), radar.words(o, str))
+
+    def test_rain_going_away_is_not_announced(self):
+        frames = [(self.NOW - 1800 + i * 600, blobs((-4 * i, 0))) for i in range(4)]
+        frames = [(t, bytes(v if i % radar.SIDE < 78 else 0 for i, v in enumerate(g))) for t, g in frames]
+        self.assertIsNone(radar.outlook(self.NOW, False, radar.read(frames, 53), self.dry())["start"])
+
+    def test_no_clear_way_uses_the_forecast(self):
+        import random
+        rnd = random.Random(1)
+        frames = [(self.NOW - 1200 + i * 600, bytes(3 if rnd.random() < 0.03 else 0 for _ in range(radar.SIDE ** 2))) for i in range(3)]
+        r = radar.read(frames, 53)
+        self.assertIsNone(r["steps"])
+        o = radar.outlook(self.NOW, False, r, self.dry(q2=0.4, q3=0.3))
+        self.assertEqual((o["start"], o["stop"], o["source"]), (self.dry()["time"][2], self.dry()["time"][4], "forecast"))
+
+    def test_old_radar_and_no_data(self):
+        r = {"ts": self.NOW - 3600, "steps": [[self.NOW, 5, 1.0]]}
+        self.assertIsNone(radar.outlook(self.NOW, False, r, self.dry())["start"])
+        o = radar.outlook(self.NOW, False, None, None)
+        self.assertEqual((o["steps"], radar.words(o, str)), ([], "No rain forecast has arrived yet"))
+
+    def test_station_decides_about_now(self):
+        wet = {"ts": self.NOW, "steps": [[self.NOW + i * 300, 3 if i < 5 else 0, 1.0 if i < 5 else 0] for i in range(14)]}
+        o = radar.outlook(self.NOW, True, wet, self.dry())
+        self.assertEqual((o["start"], o["stop"]), (self.NOW, self.NOW + 1500))
+        o = radar.outlook(self.NOW, True, None, self.dry())  # the forecast sees no rain at all, so it can't say
+        self.assertEqual((o["stop"], radar.words(o, str)), (None, "Raining"))
+
+    def test_png_and_grid(self):
+        cyan, clear = (0, 100, 230, 255), (0, 0, 0, 0)
+        tile = png(256, 256, [cyan] * 256 * 256)
+        g = radar.grid(lambda x, y: tile, 53, -2)
+        self.assertEqual((len(g), set(g)), (radar.SIDE ** 2, {2}))
+        self.assertEqual(set(radar.grid(lambda x, y: png(256, 256, [clear] * 256 * 256), 53, -2)), {0})
+        for bad in (b"", b"<html>", tile[:200]):
+            with self.assertRaises(Exception):
+                radar.decode_png(bad)
+
+    def test_tiles_are_shared_and_limited(self):
+        asked = []
+        t = radar.Tiles(lambda url: asked.append(url) or b"\x89PNG", lambda: ("https://x", {100: "/p"}))
+        self.assertEqual((t.tile(100, 7, 1, 2), t.tile(100, 7, 1, 2)), (b"\x89PNG",) * 2)
+        self.assertEqual(asked, ["https://x/p/256/7/1/2/2/0_0.png"])
+        for bad in ((101, 7, 1, 2), (100, 8, 1, 2), (100, 7, 128, 2)):
+            with self.assertRaises(ValueError):
+                t.tile(*bad)
+        got = [t.tile(100, 7, i, 9) for i in range(80)]
+        self.assertEqual((got.count(None), len(asked)), (11, 70))
+
+    def test_api(self):
+        app = App(cfg(data=self.dir.name, port=0), listen=False)
+        self.addCleanup(app.store.db.close)
+        self.assertEqual(app.rain_next({})["text"], "No rain forecast has arrived yet")
+        now = int(time.time())
+        app.store.put("radar", {"ts": now - 300, "steps": [[now // 300 * 300 + i * 300, 2 if 3 <= i < 6 else 0, 0.9] for i in range(-1, 14)],
+                                "speed": 40, "from": 270, "px": [1, 0], "host": "h", "frames": []})
+        small = app.rain_next({})
+        self.assertEqual((small["raining"], small["level"], small["source"]), (False, 2, "radar"))
+        self.assertTrue(9 <= small["in"] <= 15, small)
+        self.assertLess(len(json.dumps(small)), 300)
+        self.assertEqual(app.rain({})["radar"]["from"], "W")
 
 
 class Import(unittest.TestCase):

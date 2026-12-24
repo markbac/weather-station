@@ -152,3 +152,4 @@ tr.best td { font-weight: 650; }
 .warned.red { border-color: #d32f2f; }
 .warned summary { cursor: pointer; padding: 4px 0; }
 .warned p { margin: 6px 0; }
+.radar { display: block; width: 100%; height: min(70vh, 640px); margin-top: 14px; border: 1px solid var(--edge); border-radius: 14px; }

@@ -1,0 +1,11 @@
+html, body { height: 100%; margin: 0; font: 15px/1.4 system-ui, "Segoe UI", Roboto, sans-serif; }
+#map { height: 100%; background: #dfe5ea; }
+.leaflet-base-pane { filter: grayscale(.8) brightness(1.04); }
+#says, #bar { position: absolute; z-index: 1000; background: rgba(20, 26, 34, .88); color: #fff; border-radius: 12px; }
+#says { top: 12px; left: 56px; right: 12px; width: fit-content; max-width: calc(100% - 92px); padding: 10px 16px; font-size: 18px; font-weight: 600; box-sizing: border-box; }
+#says small { display: block; font-size: 13px; font-weight: 400; opacity: .85; }
+#bar { left: 12px; right: 12px; bottom: 28px; display: flex; align-items: center; gap: 12px; padding: 8px 14px; max-width: 620px; margin: 0 auto; }
+#bar input { flex: 1; min-width: 60px; accent-color: #6aabf1; }
+#bar button { width: 40px; height: 36px; border: 0; border-radius: 8px; background: #2b3a4c; color: #fff; font-size: 14px; cursor: pointer; }
+#time { min-width: 118px; text-align: right; font-variant-numeric: tabular-nums; }
+#time.guess { color: #ffd27a; }

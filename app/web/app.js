@@ -93,6 +93,7 @@ pages.now = async () => {
     section("Next 24 hours", h("div", { class: "card strip", tabindex: 0, role: "group", "aria-label": "Hour by hour" }, d.hours.slice(0, 24).map((x) => h("div", { class: "hour" + (x.day ? "" : " dark") },
       hhmm(x.ts), h("div", null, icon(x.icon, !x.day)), h("b", null, deg(x.temp)), h("span", { class: (x.rain || 0) >= 0.1 ? "wet" : "" }, (x.rain || 0) >= 0.1 ? fix(x.rain, 1) + " mm" : pct(x.pop)),
       h("span", null, windNum(x.gust) + " " + from(x.dir)))), ), h("p", { class: "small muted", style: "margin-top:6px" }, `Temperature, then rain (or the chance of it), then gusts in ${UNITS[unit][1]}.`)),
+    d.rain && h("div", { class: "card", style: "margin-top:14px" }, h("a", { href: "#rain" }, d.rain.text), " · rain radar"),
     rainSoon.some((p) => p[1] > 0) && h("div", { style: "margin-top:14px" }, timeChart({ title: "Rain in the next four hours", sub: "Forecast rate, mm an hour", from: rainSoon[0][0], to: rainSoon.at(-1)[0] + 900, min: 0, least: 1, height: 130, fmt: num(1, " mm/h"),
       series: [{ name: "Rain", color: col.rain, type: "bar", step: 900, pts: rainSoon }] })),
     section("Station readings, last 24 hours", h("div", { class: "grid tiles", style: "margin:0" },
@@ -105,6 +106,21 @@ pages.now = async () => {
       tile("UV index", fix(n.uv, 1), "", `Highest today ${fix(n.uv_today, 1)}`, n.uv >= 8 ? "Very high" : n.uv >= 6 ? "High" : n.uv >= 3 ? "Moderate" : "Low", spark(c("uv"), col.uv, { min: 0, least: 1 })),
       tile("Lightning", fix(n.strikes3h), n.strikes3h === 1 ? "strike in 3 h" : "strikes in 3 h", n.strike ? `Latest about ${fix(n.strike.km)} km away` : "Detected up to 40 km away"),
       d.air && tile("Air quality", fix(aq), "index", `PM2.5 ${fix(d.air.pm2_5)}, ozone ${fix(d.air.ozone)}, NO₂ ${fix(d.air.nitrogen_dioxide)} µg/m³ (modelled, not measured)`, aqWord))),
+  ];
+};
+
+// ---- Rain
+pages.rain = async () => {
+  const d = await api("rain"), s0 = d.steps, end = d.until || d.at + 14400;
+  const bars = (src) => s0.filter((x) => x[2] === src).map((x) => [x[0], x[1]]);
+  return [
+    h("div", { class: "card headline" }, icon(d.raining || d.start ? "rain" : "partly"), h("div", null, h("h2", { style: "margin:0" }, d.text),
+      h("p", { class: "muted" }, d.radar?.speed && d.radar.from ? `The rain on the radar is moving from the ${d.radar.from} at about ${wind(d.radar.speed / 3.6)}.` : "Nothing on the radar is heading this way clearly enough to follow."))),
+    s0.length > 0 && h("div", { style: "margin-top:14px" }, timeChart({ title: "Rain in the next four hours", sub: "How heavy it looks: 2 light, 3 moderate, 4 heavy, 5 very heavy. The radar covers the next hour, the forecast the rest", from: s0[0][0], to: end, min: 0, least: 5, height: 150,
+      fmt: (v) => ["Dry", "Drizzle", "Light", "Moderate", "Heavy", "Very heavy"][Math.round(v)] ?? "",
+      series: [{ name: "From the radar", color: C(1), type: "bar", step: 300, pts: bars("radar") }, { name: "From the forecast", color: C(7), type: "bar", step: 300, pts: bars("forecast") }] })),
+    h("iframe", { class: "radar", src: "/radar.html", title: "Rain radar map" }),
+    h("p", { class: "small muted", style: "margin-top:6px" }, "Pictures marked as an estimate are the latest radar moved along the way the rain is going. Showers can grow or fade on the way."),
   ];
 };
 
@@ -348,7 +364,7 @@ pages.accuracy = async () => {
 };
 
 // ---- Station
-const SOURCES = { warnings: "Met Office warnings", forecast: "Main forecast", models: "Five forecasters", nowcast: "Rain in the next hours", air: "Air quality and pollen", ensemble: "ECMWF's 51 alternatives", past: "Past forecasts, for scoring", climate: "Climate, 1991 to 2020", recent: "ERA5 for recent days", tempest_forecast: "Tempest's own forecast", gaps: "Missing minutes from Tempest" };
+const SOURCES = { warnings: "Met Office warnings", forecast: "Main forecast", models: "Five forecasters", nowcast: "Rain in the next hours", radar: "Rain radar", air: "Air quality and pollen", ensemble: "ECMWF's 51 alternatives", past: "Past forecasts, for scoring", climate: "Climate, 1991 to 2020", recent: "ERA5 for recent days", tempest_forecast: "Tempest's own forecast", gaps: "Missing minutes from Tempest" };
 pages.station = async () => {
   const d = await api("station"), v = d.device.voltage, sig = (x) => (none(x) ? "–" : x > -70 ? "Strong" : x > -85 ? "Fair" : "Weak"), up = (x) => (none(x) ? "–" : plural(Math.floor(x / 86400), "day"));
   const now = Date.now() / 1000, head = [["Source", 0], ["Last fetched", 0], ["State", 0]];
@@ -372,7 +388,7 @@ pages.station = async () => {
 };
 
 // ---- getting around
-const TABS = { now: "Now", forecast: "Forecast", history: "History", analysis: "Analysis", accuracy: "Accuracy", station: "Station" };
+const TABS = { now: "Now", rain: "Rain", forecast: "Forecast", history: "History", analysis: "Analysis", accuracy: "Accuracy", station: "Station" };
 const main = document.getElementById("main"), tabs = document.getElementById("tabs");
 const page = () => (location.hash.slice(1) in pages ? location.hash.slice(1) : "now");
 let drawn = null, turn = 0;

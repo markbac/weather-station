@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+import radar
 from analysis import Analysis
 from calc import beaufort, compass, tendency
 from insights import Insights
@@ -36,7 +38,7 @@ AIR_FIELDS = [
     ("alder_pollen", "Alder", "grains/m³", [40, 80, 200]), ("birch_pollen", "Birch", "grains/m³", [40, 80, 200]),
     ("olive_pollen", "Olive", "grains/m³", [40, 80, 200]), ("grass_pollen", "Grass", "grains/m³", [30, 50, 150]),
     ("mugwort_pollen", "Mugwort", "grains/m³", [20, 50, 100]), ("ragweed_pollen", "Ragweed", "grains/m³", [20, 50, 100])]
-STATIC = {"/" + p.name: p for p in WEB.iterdir() if p.suffix in TYPES} if WEB.is_dir() else {}
+STATIC = {"/" + p.relative_to(WEB).as_posix(): p for p in WEB.rglob("*") if p.suffix in TYPES} if WEB.is_dir() else {}
 STATIC["/"] = WEB / "index.html"
 
 
@@ -44,6 +46,7 @@ def config(env=os.environ):
     tz = env.get("TZ") or "Europe/London"
     region = env.get("WARNINGS_REGION", "")
     return SimpleNamespace(
+        here=(float(env["LATITUDE"]), float(env["LONGITUDE"])),  # as given: only used here, for the radar
         lat=round(float(env["LATITUDE"]), 1), lon=round(float(env["LONGITUDE"]), 1),
         elevation=float(env.get("ELEVATION") or 0), tz=ZoneInfo(tz), tz_name=tz, token=env.get("TEMPEST_TOKEN", "").strip(),
         serial=env.get("STATION_SERIAL", "").strip(), warnings_region=region if region.isalpha() else "",
@@ -62,7 +65,7 @@ class App:
         self.lock = threading.Lock()  # one calculation at a time; results are cached
         self.routes = {"/api/live": self.live, "/api/now": self.now, "/api/forecast": self.forecast,
                        "/api/history": self.history, "/api/analysis": self.report, "/api/accuracy": self.accuracy,
-                       "/api/air": self.air, "/api/warnings": self.warnings, "/api/station": self.station, "/api/health": self.health}
+                       "/api/rain": self.rain, "/api/rain/next": self.rain_next, "/api/radar": self.radar, "/api/air": self.air, "/api/warnings": self.warnings, "/api/station": self.station, "/api/health": self.health}
 
     def start(self):
         self.listener.start()
@@ -97,7 +100,7 @@ class App:
             if abs(air["time"][i] - t) < 7200:
                 quality = {k: v[i] for k, v in air.items()}
         return {"now": n, "insights": self.insights.all(), "hours": hours, "today": f["days"][0] if f and f["days"] else None,
-                "day": self.analysis.history(int(t) - 86400, int(t) + 60), "air": quality, "nowcast": nowcast,
+                "day": self.analysis.history(int(t) - 86400, int(t) + 60), "air": quality, "nowcast": nowcast, "rain": self.rain_next(q),
                 "warnings": {**warnings, "at": at} if warnings else None, "place": self.cfg.tz_name}
 
     def forecast(self, q):
@@ -134,6 +137,27 @@ class App:
         return {"time": times, "values": {k: [rows.get(t, blank)[i] for t in times] for i, k in enumerate(AIR)},
                 "fields": [{"key": k, "name": n, "unit": u, "bands": b} for k, n, u, b in AIR_FIELDS], "daily": daily,
                 "forecastFrom": min(ahead, default=None), "first": ends["a"]}
+
+    def rain(self, q):
+        """When rain should start or stop, and the next four hours in five-minute steps."""
+        now, last = int(time.time()), self.store.last()
+        seen = self.store.get("radar")[0]
+        o = radar.outlook(now, bool(last and last["rain"] and now - last["ts"] < 300), seen, self.store.get("nowcast")[0])
+        return {"v": 1, **o, "text": radar.words(o, lambda t: f"{self.analysis.local(t):%H:%M}"),
+                "radar": seen and {"ts": seen["ts"], "speed": seen["speed"], "from": seen["from"] is not None and compass(seen["from"]) or None}}
+
+    def rain_next(self, q):
+        """The same in a few numbers, for small displays."""
+        o = self.rain(q)
+        mins = lambda t: None if t is None else max(0, round((t - o["at"]) / 60))  # noqa: E731
+        return {"v": 1, "raining": o["raining"], "in": None if o["raining"] else mins(o["start"]), "stops": mins(o["stop"]),
+                "level": o["level"], "word": radar.WORDS[o["level"]], "source": o["source"], "text": o["text"],
+                "age": o["radar"] and o["at"] - o["radar"]["ts"]}
+
+    def radar(self, q):
+        """For the map: when the radar pictures were taken, and how the rain is moving (zoom 7 pixels a minute)."""
+        d = self.store.get("radar")[0] or {}
+        return {"here": self.cfg.here, "frames": [f["ts"] for f in d.get("frames") or []], "move": d.get("px"), "rain": self.rain(q)}
 
     def current_warnings(self):
         w, at = self.store.get("warnings")
@@ -223,6 +247,16 @@ def handler(app):
                         body = app.export(q)
                     return self.reply(200, body, "text/csv; charset=utf-8",
                                       {"Content-Disposition": 'attachment; filename="weather.csv"'})
+                tile = re.fullmatch(r"/api/radar/(\d{10})/(\d)/(\d{1,3})/(\d{1,3})\.png", url.path)
+                if tile:
+                    try:
+                        body = app.sources.tiles.tile(*map(int, tile.groups()))
+                    except (RuntimeError, OSError) as e:
+                        log.info("Radar picture: %s", e)
+                        body = None
+                    if body is None:
+                        return self.reply(503, b"", headers={"Retry-After": "20"})
+                    return self.reply(200, body, "image/png", {"Cache-Control": "max-age=7200"})
                 route = app.routes.get(url.path)
                 if not route:
                     return self.reply(404, b'{"error":"not found"}')
@@ -251,8 +285,9 @@ def handler(app):
                 body = gzip.compress(body, 5)
             self.send_response(code)
             for k, v in {"Content-Type": kind, "Content-Length": len(body), "Cache-Control": "no-cache",
-                         "Vary": "Accept-Encoding", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                         "Vary": "Accept-Encoding", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin-when-cross-origin",
                          "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                                                    "img-src 'self' data: https://tile.openstreetmap.org; "
                                                     "base-uri 'none'; form-action 'none'", **(headers or {})}.items():
                 self.send_header(k, str(v))
             if zipped:

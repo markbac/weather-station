@@ -18,6 +18,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import UTC, date, datetime, timedelta
 
+import radar
 from calc import quantile
 from station import Cloud, gaps, number
 from store import AIR
@@ -75,7 +76,10 @@ class Sources(threading.Thread):
         self.store, self.cfg, self.listener = store, cfg, listener
         self.cloud = Cloud(cfg.token) if cfg.token else None
         self.state: dict[str, dict] = {}
+        self.pictures: dict[int, bytes] = {}  # recent radar around the station, by time
+        self.tiles = radar.Tiles(lambda url: fetch(url, timeout=20), self.shown)
         self.jobs = [("forecast", 1800, self.forecast), ("models", 3600, self.models), ("nowcast", 900, self.nowcast),
+                     ("radar", 240, self.radar),
                      ("air", 3600, self.air), ("ensemble", 6 * 3600, self.ensemble), ("past", 12 * 3600, self.past),
                      ("climate", 30 * 86400, self.climate), ("recent", 86400, self.recent)]
         if cfg.warnings_region:
@@ -137,6 +141,30 @@ class Sources(threading.Thread):
         # Stamped with the end of each quarter hour.
         m = self.om("api", minutely_15="precipitation", forecast_minutely_15=17)["minutely_15"]
         self.store.put("nowcast", {"time": [t - 900 for t in m["time"]], "rain": m["precipitation"]})
+
+    def radar(self):
+        maps = json.loads(fetch(radar.API, timeout=30))
+        host, past = str(maps["host"]), maps["radar"]["past"]
+        if not re.fullmatch(r"https://[a-z0-9.-]+\.rainviewer\.com", host):
+            raise RuntimeError("unexpected radar address")
+        past = [{"ts": int(f["time"]), "path": f["path"]} for f in past if re.fullmatch(r"/[\w/.-]+", str(f["path"]))]
+        if not past:
+            raise RuntimeError("no radar pictures")
+        old = self.store.get("radar")[0]
+        if self.pictures and old and old["ts"] == past[-1]["ts"]:
+            return
+        lat, lon = self.cfg.here
+        for f in past[-4:]:
+            if f["ts"] not in self.pictures:
+                base = f"{host}{f['path']}/{radar.TILE}/{radar.ZOOM}"
+                self.pictures[f["ts"]] = radar.grid(lambda x, y, base=base: fetch(f"{base}/{x}/{y}/2/0_0.png", timeout=30), lat, lon)
+        self.pictures = {f["ts"]: self.pictures[f["ts"]] for f in past[-4:]}
+        self.store.put("radar", {**radar.read(sorted(self.pictures.items()), lat), "host": host, "frames": past[-7:]})
+
+    def shown(self):
+        """The radar pictures on the map: the last hour."""
+        d = self.store.get("radar")[0] or {}
+        return d.get("host"), {f["ts"]: f["path"] for f in d.get("frames") or []}
 
     def air(self):
         h = self.om("air-quality-api", "/v1/air-quality", hourly=",".join(AIR), forecast_days=5, past_days=7)["hourly"]

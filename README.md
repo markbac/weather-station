@@ -6,6 +6,8 @@ Live readings from the Tempest, a forecast corrected with the station's own hist
 - Hourly history from August 2026 was imported from Home Assistant with `tools/import_ha.py`.
 - Forecasts, past forecasts, air quality and the 1991 to 2020 climate come from Open-Meteo (free, no key). It is sent the
   position rounded to 0.1 degree, about 10 km. Warnings come from the Met Office's public feed for the region.
+- Rain radar comes from [RainViewer](https://www.rainviewer.com/) (free for personal use, credit needed), through this server so
+  every screen shares the same pictures.
 - Air quality and pollen (hourly) and every weather warning are kept from 24 December 2026 on. Air quality is modelled for
   the area, not measured here.
 - `data/weather.db` holds everything. A copy is made nightly in `data/backup`, the last seven kept, on the same disk.
@@ -24,11 +26,17 @@ Then open `http://<that machine>:8093/`. It must be on the same network as the T
 
 ## Settings (`.env`)
 
-`LATITUDE`, `LONGITUDE` (rounded again when read), `ELEVATION` in metres, `TZ`, `STATION_SERIAL`, `WARNINGS_REGION`
+`LATITUDE`, `LONGITUDE` (give 3 or more decimals: the radar uses them here, and everything sent out is rounded), `ELEVATION` in metres, `TZ`, `STATION_SERIAL`, `WARNINGS_REGION`
 (Met Office region code, such as `nw`), and optionally `TEMPEST_TOKEN`.
 
 With a token the page also fetches the station's whole minute-by-minute history, fills gaps and scores Tempest's own
 forecast. To add one: run `tools/set-token.sh` from the folder with `compose.yaml` in it
+
+## When will it rain?
+
+The last half hour of radar shows which way the rain is moving. The newest picture is moved along that way for the next hour, and
+the forecast covers the three hours after. The station itself decides whether it is raining now. Showers can grow or fade on the
+way, so the first half hour is the most reliable. If the rain has no clear direction, the forecast is used throughout.
 
 ## How the local forecast works
 
@@ -43,6 +51,10 @@ Temperature normals are moved, and rain normals scaled, by the difference betwee
 - `/api/air`: air quality and pollen, the past 7 days and next 4. `?from=&to=` (Unix seconds) for other ranges; over 31 days
   gives each day's highest. `forecastFrom` is where the forecast starts, and `fields` has names, units and band limits.
 - `/api/warnings`: warnings in force, worst first. `?area=` filters by a word in the text, `?from=&to=` gives past ones.
+- `/api/rain/next`: under 300 bytes, for ESP devices. `raining`, `in` (minutes until rain, `null` if none is expected in four
+  hours), `stops` (minutes), `level` (2 light to 5 very heavy), `source` (`radar` or `forecast`), `text`, `age` of the radar in seconds.
+- `/api/rain`: the same with times, the way the rain is moving, and the next four hours in five-minute steps.
+- `/radar.html`: the radar map on its own, to show inside other pages.
 - `/api/now` and `/api/forecast`: everything on the Now and Forecast pages.
 
 ## Develop
