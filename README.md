@@ -2,7 +2,6 @@
 
 Live readings from the Tempest, a forecast corrected with the station's own history, and analysis of both.
 
-- Live: http://docker-host:8093/ (Dockge stack `/opt/stacks/weather`: `compose.yaml`, `.env`, `src/` = this folder, `data/`)
 - The station is heard directly: its hub broadcasts on UDP 50222. No account or internet needed for live readings.
 - Hourly history from August 2026 was imported from Home Assistant with `tools/import_ha.py`.
 - Forecasts, past forecasts, air quality and the 1991 to 2020 climate come from Open-Meteo (free, no key). It is sent the
@@ -12,13 +11,24 @@ Live readings from the Tempest, a forecast corrected with the station's own hist
 - `data/weather.db` holds everything. A copy is made nightly in `data/backup`, the last seven kept, on the same disk.
 - Read only, with no login. Keep it on the home network.
 
+## Run it
+
+On any Linux machine with Docker, on any network:
+
+    git clone https://github.com/markbac/weather-station.git && cd weather-station
+    mkdir -p data && cp .env.example .env      # then put your position in .env
+    docker compose up -d --build
+
+Then open `http://<that machine>:8093/`. It must be on the same network as the Tempest hub to hear it. Set `PUID` and
+`PGID` in `.env` if your user is not 1000.
+
 ## Settings (`.env`)
 
 `LATITUDE`, `LONGITUDE` (rounded again when read), `ELEVATION` in metres, `TZ`, `STATION_SERIAL`, `WARNINGS_REGION`
 (Met Office region code, such as `nw`), and optionally `TEMPEST_TOKEN`.
 
 With a token the page also fetches the station's whole minute-by-minute history, fills gaps and scores Tempest's own
-forecast. To add one: `ssh -t user@docker-host /opt/stacks/weather/set-token.sh`
+forecast. To add one: run `tools/set-token.sh` from the folder with `compose.yaml` in it
 
 ## How the local forecast works
 
@@ -37,6 +47,6 @@ Temperature normals are moved, and rain normals scaled, by the difference betwee
 
 ## Develop
 
-Tests: `python tests/test_weather.py`. Deploy from Git Bash:
+Tests: `python tests/test_weather.py`. To update a machine over SSH, from Git Bash:
 
-    tar cf - Dockerfile .dockerignore README.md app tests tools | ssh user@docker-host 'tar xf - -C /opt/stacks/weather/src && cd /opt/stacks/weather && docker compose up -d --build'
+    git archive HEAD | ssh user@docker-host 'tar xf - -C weather-station && cd weather-station && docker compose up -d --build'

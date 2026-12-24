@@ -1,10 +1,11 @@
-# Weather Station: Tempest readings, forecasts and analysis. See src/README.md
+# Weather Station: Tempest readings, forecasts and analysis. See README.md
 services:
   weather:
-    build: ./src
+    build: ${SOURCE:-.}
     image: weather-station:local
     container_name: weather
     restart: unless-stopped
+    user: "${PUID:-1000}:${PGID:-1000}"
     # Host networking, because the Tempest hub's broadcasts (UDP 50222) don't reach a bridge network.
     network_mode: host
     env_file: .env

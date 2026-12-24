@@ -1,7 +1,7 @@
 #!/bin/sh
-# Adds a Tempest token (tempestwx.com > Settings > Data Authorizations > Create Token) and restarts the page.
+# Run in the folder with compose.yaml and .env. Adds a Tempest token (tempestwx.com > Settings > Data Authorizations > Create Token) and restarts the page.
 set -e
-cd /opt/stacks/weather
+[ -f .env ] || { echo "Run this from the folder with compose.yaml and .env in it."; exit 1; }
 printf 'Paste the Tempest token (it stays hidden): '
 stty -echo; read -r token; stty echo; echo
 case "$token" in *[!A-Za-z0-9-]*|'') echo "That doesn't look like a token. Nothing changed."; exit 1;; esac
