@@ -2,7 +2,7 @@
 
 Live readings from the Tempest, a forecast corrected with the station's own history, and analysis of both.
 
-- Live: http://10.0.11.195:8093/ (Dockge stack `/opt/stacks/weather`: `compose.yaml`, `.env`, `src/` = this folder, `data/`)
+- Live: http://docker-host:8093/ (Dockge stack `/opt/stacks/weather`: `compose.yaml`, `.env`, `src/` = this folder, `data/`)
 - The station is heard directly: its hub broadcasts on UDP 50222. No account or internet needed for live readings.
 - Hourly history from August 2026 was imported from Home Assistant with `tools/import_ha.py`.
 - Forecasts, past forecasts, air quality and the 1991 to 2020 climate come from Open-Meteo (free, no key). It is sent the
@@ -18,7 +18,7 @@ Live readings from the Tempest, a forecast corrected with the station's own hist
 (Met Office region code, such as `nw`), and optionally `TEMPEST_TOKEN`.
 
 With a token the page also fetches the station's whole minute-by-minute history, fills gaps and scores Tempest's own
-forecast. To add one: `ssh -t mbacon@10.0.11.195 /opt/stacks/weather/set-token.sh`
+forecast. To add one: `ssh -t user@docker-host /opt/stacks/weather/set-token.sh`
 
 ## How the local forecast works
 
@@ -39,4 +39,4 @@ Temperature normals are moved, and rain normals scaled, by the difference betwee
 
 Tests: `python tests/test_weather.py`. Deploy from Git Bash:
 
-    tar cf - Dockerfile .dockerignore README.md app tests tools | ssh mbacon@10.0.11.195 'tar xf - -C /opt/stacks/weather/src && cd /opt/stacks/weather && docker compose up -d --build'
+    tar cf - Dockerfile .dockerignore README.md app tests tools | ssh user@docker-host 'tar xf - -C /opt/stacks/weather/src && cd /opt/stacks/weather && docker compose up -d --build'
