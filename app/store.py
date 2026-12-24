@@ -13,6 +13,8 @@ OBS = ["ts", "lull", "wind", "gust", "dir", "pres", "temp", "rh", "lux", "uv", "
 HOUR = ["ts", "temp", "tmin", "tmax", "rh", "pres", "wind", "gust", "wx", "wy", "solar", "uv", "rain", "wet", "strikes",
         "ldist", "n", "src"]
 FC = ["ts", "model", "lead", "temp", "rain", "wind", "gust"]
+AIR = ["european_aqi", "pm2_5", "pm10", "ozone", "nitrogen_dioxide", "alder_pollen", "birch_pollen", "grass_pollen",
+       "mugwort_pollen", "ragweed_pollen", "olive_pollen"]
 FULL_HOUR = 45  # minutes of live readings that outrank an imported hour
 
 SCHEMA = f"""
@@ -20,6 +22,9 @@ CREATE TABLE IF NOT EXISTS obs({",".join(OBS)}, PRIMARY KEY(ts)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hourly({",".join(HOUR)}, PRIMARY KEY(ts)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fc({",".join(FC)}, PRIMARY KEY(model, lead, ts)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS events(ts, kind, data, PRIMARY KEY(ts, kind)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS air(ts,{",".join(AIR)}, PRIMARY KEY(ts)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS warnings(id INTEGER PRIMARY KEY, region, level, kind, title, text, link, first, last);
+CREATE INDEX IF NOT EXISTS warnings_last ON warnings(last);
 CREATE TABLE IF NOT EXISTS docs(name PRIMARY KEY, at, body) WITHOUT ROWID;
 """
 
@@ -110,6 +115,42 @@ class Store:
     def events(self, since, kind=None):
         rows = self.q("SELECT * FROM events WHERE ts>=? ORDER BY ts DESC LIMIT 500", since)
         return [{"ts": r["ts"], "kind": r["kind"], **json.loads(r["data"])} for r in rows if kind in (None, r["kind"])]
+
+    # ---- air quality and pollen (modelled)
+    def add_air(self, hourly: dict, now: int) -> None:
+        """Keep the hours up to now. Later figures replace earlier ones, but a blank never does."""
+        rows = []
+        for i, t in enumerate(hourly["time"]):
+            vals = [hourly[k][i] if k in hourly else None for k in AIR]
+            if t <= now and any(v is not None for v in vals):
+                rows.append((t, *vals))
+        with self.lock, self.db:
+            self.db.executemany(f"INSERT INTO air VALUES({','.join('?' * (len(AIR) + 1))}) ON CONFLICT(ts) DO UPDATE SET "
+                                + ",".join(f"{k}=COALESCE(excluded.{k},{k})" for k in AIR), rows)
+
+    def air(self, start, end):
+        return self.q("SELECT * FROM air WHERE ts>=? AND ts<? ORDER BY ts", start, end)
+
+    # ---- weather warnings
+    def log_warnings(self, region: str, items: list[dict], now: int, previous: int | None) -> None:
+        """Note the warnings in force. One already seen recently, or at the previous successful fetch however long
+        ago that was, is the same warning; anything else is a new row."""
+        since = min(now - 7200, (previous or now) - 60)
+        with self.lock, self.db:
+            for w in items:
+                old = self.db.execute("SELECT id FROM warnings WHERE region=? AND title=? AND text=? AND last>=? "
+                                      "ORDER BY last DESC LIMIT 1", (region, w["title"], w["text"], since)).fetchone()
+                if old:
+                    self.db.execute("UPDATE warnings SET last=? WHERE id=?", (now, old["id"]))
+                else:
+                    self.db.execute("INSERT INTO warnings(region,level,kind,title,text,link,first,last) "
+                                    "VALUES(?,?,?,?,?,?,?,?)",
+                                    (region, w["level"], w["kind"], w["title"], w["text"], w["link"], now, now))
+
+    def warnings(self, start, end) -> list[dict]:
+        rows = self.q("SELECT level,kind,title,text,link,first,last FROM warnings WHERE last>=? AND first<? "
+                      "ORDER BY first DESC, id DESC LIMIT 500", start, end)
+        return [dict(r) for r in rows]
 
     # ---- past forecasts
     def add_fc(self, rows: list[tuple]) -> None:

@@ -20,14 +20,22 @@ from zoneinfo import ZoneInfo
 from analysis import Analysis
 from calc import beaufort, compass, tendency
 from insights import Insights
-from sources import Sources
+from sources import Sources, order, read_warning
 from station import Listener
-from store import HOUR, Store
+from store import AIR, HOUR, Store
 
 log = logging.getLogger("server")
 WEB = Path(__file__).parent / "web"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json"}
+# Name, unit and the top of each band. Index: good, fair, moderate, poor, very poor. Others: low, moderate, high.
+AIR_FIELDS = [
+    ("european_aqi", "Air quality index", "", [20, 40, 60, 80, 100]),
+    ("pm2_5", "Fine particles (PM2.5)", "µg/m³", [10, 25, 50]), ("pm10", "Coarse particles (PM10)", "µg/m³", [20, 50, 100]),
+    ("nitrogen_dioxide", "Nitrogen dioxide", "µg/m³", [40, 90, 120]), ("ozone", "Ozone", "µg/m³", [50, 100, 130]),
+    ("alder_pollen", "Alder", "grains/m³", [40, 80, 200]), ("birch_pollen", "Birch", "grains/m³", [40, 80, 200]),
+    ("olive_pollen", "Olive", "grains/m³", [40, 80, 200]), ("grass_pollen", "Grass", "grains/m³", [30, 50, 150]),
+    ("mugwort_pollen", "Mugwort", "grains/m³", [20, 50, 100]), ("ragweed_pollen", "Ragweed", "grains/m³", [20, 50, 100])]
 STATIC = {"/" + p.name: p for p in WEB.iterdir() if p.suffix in TYPES} if WEB.is_dir() else {}
 STATIC["/"] = WEB / "index.html"
 
@@ -54,7 +62,7 @@ class App:
         self.lock = threading.Lock()  # one calculation at a time; results are cached
         self.routes = {"/api/live": self.live, "/api/now": self.now, "/api/forecast": self.forecast,
                        "/api/history": self.history, "/api/analysis": self.report, "/api/accuracy": self.accuracy,
-                       "/api/station": self.station, "/api/health": self.health}
+                       "/api/air": self.air, "/api/warnings": self.warnings, "/api/station": self.station, "/api/health": self.health}
 
     def start(self):
         self.listener.start()
@@ -81,7 +89,7 @@ class App:
         t = time.time()
         hours = [h for h in f["hours"] if h["ts"] + 3600 > t][:36] if f else []
         air, _ = self.store.get("air")
-        warnings, at = self.store.get("warnings")
+        warnings, at = self.current_warnings()
         nowcast, _ = self.store.get("nowcast")
         quality = None
         if air:
@@ -100,6 +108,50 @@ class App:
         air, _ = self.store.get("air")
         return {**f, "hours": [h for h in f["hours"] if h["ts"] >= start], "activities": self.analysis.activities(),
                 "seen": self.analysis.history(start, int(time.time()) + 60), "air": air}
+
+    def air(self, q):
+        """Air quality and pollen: hours already past from the history, later ones from the forecast."""
+        now = int(time.time())
+        start, end = int(q.get("from") or now - 7 * 86400), int(q.get("to") or now + 4 * 86400)
+        if not 0 <= start < end <= now + 6 * 86400:
+            raise ValueError("bad range")
+        kept = {x["ts"]: [x[k] for k in AIR] for x in self.store.air(start, end)}
+        ends = self.store.one("SELECT MIN(ts) AS a, MAX(ts) AS b FROM air")
+        doc = self.store.get("air")[0] or {"time": []}
+        ahead = {t: [doc[k][i] if k in doc else None for k in AIR] for i, t in enumerate(doc["time"])
+                 if start <= t < end and t > (ends["b"] or 0)}
+        rows, daily = {**kept, **ahead}, end - start > 31 * 86400
+        if daily:
+            days = {}
+            for t, v in rows.items():
+                days.setdefault(self.analysis.day_start(self.analysis.local(t).date()), []).append(v)
+            rows = {t: [max((x for x in c if x is not None), default=None) for c in zip(*v, strict=True)]
+                    for t, v in days.items()}
+            times = sorted(rows)
+        else:
+            times = list(range(min(rows), max(rows) + 1, 3600)) if rows else []
+        blank = [None] * len(AIR)
+        return {"time": times, "values": {k: [rows.get(t, blank)[i] for t in times] for i, k in enumerate(AIR)},
+                "fields": [{"key": k, "name": n, "unit": u, "bands": b} for k, n, u, b in AIR_FIELDS], "daily": daily,
+                "forecastFrom": min(ahead, default=None), "first": ends["a"]}
+
+    def current_warnings(self):
+        w, at = self.store.get("warnings")
+        if w:  # a copy stored by an older version has no colours
+            w = {**w, "items": order([read_warning(x["title"], x["text"], x["link"]) for x in w["items"]])}
+        return w, at
+
+    def warnings(self, q):
+        """Warnings in force now, or every one seen between two times."""
+        if "from" in q or "to" in q:
+            start, end = self.span(q)
+            items, at, region = self.store.warnings(start, end), None, self.cfg.warnings_region
+        else:
+            w, at = self.current_warnings()
+            items, region = (w["items"], w["region"]) if w else ([], "")
+        area = str(q.get("area") or "").strip().lower()
+        return {"region": region, "at": at, "since": self.store.get("warnings_since")[1],
+                "items": [x for x in items if area in f"{x['title']} {x['text']}".lower()]}
 
     def span(self, q):
         end = int(q.get("to") or time.time())

@@ -12,9 +12,10 @@ from zoneinfo import ZoneInfo
 sys.path[:0] = [str(Path(__file__).parent.parent / "app"), str(Path(__file__).parent.parent / "tools")]
 import calc  # noqa: E402
 from analysis import Analysis  # noqa: E402
-from sources import Sources, shift_back  # noqa: E402
+from server import App  # noqa: E402
+from sources import Sources, order, read_warning, shift_back  # noqa: E402
 from station import Cloud, Listener, gaps, parse  # noqa: E402
-from store import Store  # noqa: E402
+from store import AIR, Store  # noqa: E402
 
 OBS = [1796371229, 0.12, 0.44, 0.71, 113, 15, 1027.34, 7.33, 94.74, 161, 0.0, 1, 0.5, 1, 0, 0, 2.528, 1]
 
@@ -118,6 +119,148 @@ class Storage(Base):
         with self.assertRaises(Exception) as e:
             c.get("/stations")
         self.assertNotIn("secret", str(e.exception))
+
+
+HOUR = 3600
+NOW = 1796385600 + 1800  # half past an hour
+
+
+def air(start, n, **k):
+    return {"time": [start + i * HOUR for i in range(n)], **{f: [1.0] * n for f in AIR}, **k}
+
+
+WARNING = ("Yellow warning of wind affecting North West England", "Lancashire valid from 0600 to 2100", "")
+
+
+class AirHistory(Base):
+    def test_only_past_hours_are_kept_once(self):
+        t = NOW - 1800
+        self.store.add_air(air(t - 2 * HOUR, 6), NOW)
+        self.store.add_air(air(t - 2 * HOUR, 6), NOW)
+        self.assertEqual([x["ts"] for x in self.store.air(0, 1 << 40)], [t - 2 * HOUR, t - HOUR, t])
+
+    def test_corrections_replace_but_blanks_do_not(self):
+        t = NOW - 1800
+        self.store.add_air(air(t, 1), NOW)
+        self.store.add_air(air(t, 1, ozone=[7.0], pm10=[None]), NOW)
+        x = self.store.air(t, t + 1)[0]
+        self.assertEqual((x["ozone"], x["pm10"]), (7.0, 1.0))
+
+    def test_fetch_keeps_the_page_document_as_it_was(self):
+        s = Sources(self.store, cfg(), SimpleNamespace(serial=""))
+        day = int(time.time()) // 86400 * 86400
+        asked = {}
+
+        def om(host, path, **p):
+            asked.update(p)
+            return {"hourly": air(day - 7 * 86400, 12 * 24)}
+        s.om = om
+        s.air()
+        doc = self.store.get("air")[0]
+        self.assertEqual((asked["past_days"], doc["time"][0], len(doc["time"])), (7, day - 86400, 6 * 24))
+        self.assertEqual(len(doc["ozone"]), 6 * 24)
+        self.assertGreaterEqual(len(self.store.air(0, 1 << 40)), 7 * 24)
+
+
+class WarningHistory(Base):
+    def log(self, now, *items, previous=None):
+        self.store.log_warnings("nw", [read_warning(*x) for x in items], now, previous)
+
+    def rows(self):
+        return self.store.warnings(0, 1 << 40)
+
+    def test_repeats_are_one_row(self):
+        for i in range(4):
+            self.log(NOW + i * 600, WARNING)
+        self.assertEqual([(x["first"], x["last"], x["level"], x["kind"]) for x in self.rows()],
+                         [(NOW, NOW + 1800, "yellow", "wind")])
+
+    def test_changed_text_or_a_return_is_a_new_row(self):
+        self.log(NOW, WARNING)
+        self.log(NOW + 600, (WARNING[0], "Cumbria", ""), previous=NOW)
+        self.assertEqual(len(self.rows()), 2)
+        self.log(NOW + 4 * HOUR, WARNING, previous=NOW + 4 * HOUR - 600)
+        self.assertEqual(len(self.rows()), 3)
+        self.assertEqual(self.rows()[0]["first"], NOW + 4 * HOUR)
+
+    def test_an_outage_does_not_split_a_warning(self):
+        self.log(NOW, WARNING)
+        self.log(NOW + 6 * HOUR, WARNING, previous=NOW)
+        self.assertEqual([(x["first"], x["last"]) for x in self.rows()], [(NOW, NOW + 6 * HOUR)])
+
+    def test_a_failed_fetch_changes_nothing(self):
+        import sources
+        s = Sources(self.store, cfg(warnings_region="nw"), SimpleNamespace(serial=""))
+        real = sources.fetch
+        self.addCleanup(setattr, sources, "fetch", real)
+        sources.fetch = lambda *a, **k: (f"<rss><channel><title>NW</title><item><title>{WARNING[0]}</title><description>"
+                                         f"{WARNING[1]}</description><link>https://bad.example/</link></item></channel></rss>").encode()
+        s.warnings()
+        before = self.rows()
+        self.assertEqual((len(before), before[0]["link"]), (1, ""))
+        sources.fetch = lambda *a, **k: 1 / 0
+        with self.assertRaises(ZeroDivisionError):
+            s.warnings()
+        self.assertEqual(self.rows(), before)
+
+    def test_worst_first_and_unknown_colour_last(self):
+        w = [read_warning(f"{c} warning of rain affecting X", "", "") for c in ("Purple", "Yellow", "Red", "Amber")]
+        self.assertEqual([x["level"] for x in order(w)], ["red", "amber", "yellow", ""])
+
+
+class Api(Base):
+    def setUp(self):
+        super().setUp()
+        self.app = App(cfg(data=self.dir.name, port=0), listen=False)
+        self.addCleanup(self.app.store.db.close)
+        self.t = int(time.time()) // HOUR * HOUR
+
+    def test_air_default_range(self):
+        t, st = self.t, self.app.store
+        st.add_air(air(t - 9 * 24 * HOUR, 9 * 24), t)  # up to an hour ago
+        st.db.execute("DELETE FROM air WHERE ts=?", (t - 5 * HOUR,))
+        st.put("air", air(t - 24 * HOUR, 6 * 24, ozone=[9.0] * 144))
+        d = self.app.air({})
+        self.assertFalse(d["daily"])
+        self.assertLessEqual(abs(d["time"][0] - (time.time() - 7 * 86400)), HOUR)
+        self.assertLessEqual(abs(d["time"][-1] - (time.time() + 4 * 86400)), HOUR)
+        self.assertEqual({b - a for a, b in zip(d["time"], d["time"][1:], strict=False)}, {HOUR})
+        at = dict(zip(d["time"], d["values"]["ozone"], strict=True))
+        self.assertEqual((at[t - 5 * HOUR], at[t - HOUR], at[t + HOUR]), (None, 1.0, 9.0))
+        self.assertEqual(d["forecastFrom"], t)  # not fetched since, so this hour is still a forecast
+        self.assertEqual({f["key"] for f in d["fields"]}, set(AIR))
+
+    def test_air_daily_highest_across_a_clock_change(self):
+        # 25 October 2026 lasts 25 hours in the UK
+        day = int(datetime(2026, 10, 25, tzinfo=ZoneInfo("Europe/London")).timestamp())
+        self.app.store.add_air(air(day, 26, ozone=[1.0] * 24 + [8.0, 5.0]), day + 30 * HOUR)
+        d = self.app.air({"from": day - 40 * 86400, "to": day + 2 * 86400})
+        self.assertEqual((d["daily"], d["time"], d["values"]["ozone"]), (True, [day, day + 25 * HOUR], [8.0, 5.0]))
+        self.assertIsNone(d["forecastFrom"])
+
+    def test_air_with_nothing_stored(self):
+        d = self.app.air({})
+        self.assertEqual((d["time"], d["first"], d["forecastFrom"]), ([], None, None))
+
+    def test_bad_ranges(self):
+        for q in ({"from": 5, "to": 5}, {"from": -1, "to": 5}, {"from": 0, "to": 1 << 50}, {"from": "x"}):
+            for route in (self.app.air, self.app.warnings):
+                with self.assertRaises(ValueError):
+                    route(q)
+
+    def test_warnings(self):
+        w = [read_warning(*WARNING), read_warning("Red warning of snow affecting X", "Cumbria", "")]
+        self.app.store.put("warnings", {"region": "NW", "items": w})
+        self.app.store.log_warnings("nw", w, self.t, None)
+        self.assertEqual([x["level"] for x in self.app.warnings({})["items"]], ["red", "yellow"])
+        self.assertEqual([x["level"] for x in self.app.warnings({"area": "lancashire"})["items"]], ["yellow"])
+        self.assertEqual(len(self.app.warnings({"from": self.t - 60, "to": self.t + 60})["items"]), 2)
+        self.assertEqual(self.app.warnings({"from": self.t - 600, "to": self.t - 60})["items"], [])
+
+    def test_warnings_stored_before_the_upgrade(self):
+        self.app.store.put("warnings", {"region": "NW", "items": [{"title": WARNING[0], "text": "", "link": ""}]})
+        self.assertEqual(self.app.warnings({})["items"][0]["level"], "yellow")
+        self.assertEqual(self.app.now({})["warnings"]["items"][0]["level"], "yellow")
 
 
 class Findings(Base):

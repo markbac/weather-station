@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -19,6 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from calc import quantile
 from station import Cloud, gaps, number
+from store import AIR
 
 log = logging.getLogger("sources")
 MODELS = {"ukmo_seamless": "Met Office", "ecmwf_ifs025": "ECMWF", "icon_seamless": "DWD ICON", "gfs_seamless": "NOAA GFS",
@@ -31,8 +33,7 @@ HOURLY = ["temperature_2m", "relative_humidity_2m", "dew_point_2m", "apparent_te
 BACKWARD = {"precipitation", "wind_gusts_10m", "shortwave_radiation", "sunshine_duration", "snowfall",
             "et0_fao_evapotranspiration", "precipitation_probability"}  # cover the hour before their time stamp
 CLIMATE = ["temperature_2m_max", "temperature_2m_min", "temperature_2m_mean", "precipitation_sum", "wind_gusts_10m_max"]
-AIR = ["european_aqi", "pm2_5", "pm10", "ozone", "nitrogen_dioxide", "alder_pollen", "birch_pollen", "grass_pollen",
-       "mugwort_pollen", "ragweed_pollen"]
+LEVELS = ["red", "amber", "yellow", ""]
 
 
 def fetch(url, params=None, timeout=60):
@@ -44,6 +45,20 @@ def fetch(url, params=None, timeout=60):
             return r.read()
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"{urllib.parse.urlsplit(url).hostname} answered {e.code}: {e.read(200)!r}") from None
+
+
+def read_warning(title: str, text: str, link: str) -> dict:
+    """A Met Office warning, with its colour and type read from a title such as
+    "Yellow warning of rain affecting North West England". The colour is empty if it can't be read."""
+    first = title.split(" ", 1)[0].lower()
+    kind = re.search(r"warning of (.+?)(?: affecting |$)", title, re.IGNORECASE)
+    return {"title": title, "text": text, "link": link if link.startswith("https://www.metoffice.gov.uk/") else "",
+            "level": first if first in LEVELS else "", "kind": kind[1].lower() if kind else ""}
+
+
+def order(items: list[dict]) -> list[dict]:
+    """Worst first."""
+    return sorted(items, key=lambda w: LEVELS.index(w["level"]))
 
 
 def shift_back(hourly: dict, names) -> dict:
@@ -124,8 +139,10 @@ class Sources(threading.Thread):
         self.store.put("nowcast", {"time": [t - 900 for t in m["time"]], "rain": m["precipitation"]})
 
     def air(self):
-        self.store.put("air", self.om("air-quality-api", "/v1/air-quality", hourly=",".join(AIR),
-                                      forecast_days=5, past_days=1)["hourly"])
+        h = self.om("air-quality-api", "/v1/air-quality", hourly=",".join(AIR), forecast_days=5, past_days=7)["hourly"]
+        self.store.add_air(h, int(time.time()))
+        skip = 6 * 24  # the pages only need yesterday onwards; the rest is there to fill gaps in the history
+        self.store.put("air", {k: v[skip:] for k, v in h.items()})
 
     def ensemble(self):
         d = self.om("ensemble-api", "/v1/ensemble", models="ecmwf_ifs025", forecast_days=10, timezone=self.cfg.tz_name,
@@ -147,10 +164,11 @@ class Sources(threading.Thread):
                                    + self.cfg.warnings_region, timeout=30))
         out = []
         for it in root.iter("item"):
-            link = it.findtext("link") or ""
-            out.append({"title": (it.findtext("title") or "").strip(), "text": (it.findtext("description") or "").strip(),
-                        "link": link if link.startswith("https://www.metoffice.gov.uk/") else ""})
-        self.store.put("warnings", {"region": (root.findtext("channel/title") or "").strip(), "items": out})
+            out.append(read_warning(*((it.findtext(k) or "").strip() for k in ("title", "description", "link"))))
+        self.store.log_warnings(self.cfg.warnings_region, out, int(time.time()), self.store.get("warnings")[1])
+        if not self.store.get("warnings_since")[1]:
+            self.store.put("warnings_since", True)  # when collecting began
+        self.store.put("warnings", {"region": (root.findtext("channel/title") or "").strip(), "items": order(out)})
 
     # ---- past forecasts, to score against the station
     def past(self):
