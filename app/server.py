@@ -18,11 +18,12 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+import pressure_map
 import radar
 from analysis import Analysis
 from calc import beaufort, compass, tendency
 from insights import Insights
-from sources import Sources, order, read_warning
+from sources import Sources, fetch, order, read_warning
 from station import Listener
 from store import AIR, HOUR, Store
 
@@ -37,7 +38,9 @@ AIR_FIELDS = [
     ("nitrogen_dioxide", "Nitrogen dioxide", "µg/m³", [40, 90, 120]), ("ozone", "Ozone", "µg/m³", [50, 100, 130]),
     ("alder_pollen", "Alder", "grains/m³", [40, 80, 200]), ("birch_pollen", "Birch", "grains/m³", [40, 80, 200]),
     ("olive_pollen", "Olive", "grains/m³", [40, 80, 200]), ("grass_pollen", "Grass", "grains/m³", [30, 50, 150]),
-    ("mugwort_pollen", "Mugwort", "grains/m³", [20, 50, 100]), ("ragweed_pollen", "Ragweed", "grains/m³", [20, 50, 100])]
+    ("mugwort_pollen", "Mugwort", "grains/m³", [20, 50, 100]), ("ragweed_pollen", "Ragweed", "grains/m³", [20, 50, 100]),
+    ("carbon_monoxide", "Carbon monoxide", "µg/m³", [4000, 10000, 30000]), ("sulphur_dioxide", "Sulphur dioxide", "µg/m³", [100, 200, 350]),
+    ("nitrogen_monoxide", "Nitrogen monoxide", "µg/m³", []), ("ammonia", "Ammonia", "µg/m³", []), ("dust", "Dust", "µg/m³", [])]  # these have no agreed bands
 STATIC = {"/" + p.relative_to(WEB).as_posix(): p for p in WEB.rglob("*") if p.suffix in TYPES} if WEB.is_dir() else {}
 STATIC["/"] = WEB / "index.html"
 
@@ -65,11 +68,17 @@ class App:
         self.lock = threading.Lock()  # one calculation at a time; results are cached
         self.routes = {"/api/live": self.live, "/api/now": self.now, "/api/forecast": self.forecast,
                        "/api/history": self.history, "/api/analysis": self.report, "/api/accuracy": self.accuracy,
-                       "/api/rain": self.rain, "/api/rain/next": self.rain_next, "/api/radar": self.radar, "/api/air": self.air, "/api/warnings": self.warnings, "/api/station": self.station, "/api/health": self.health}
+                       "/api/rain": self.rain, "/api/rain/next": self.rain_next, "/api/radar": self.radar, "/api/air": self.air, "/api/warnings": self.warnings, "/api/station": self.station, "/api/health": self.health,
+                       "/api/compare": self.compare, "/api/map": self.map, "/api/map/anim": self.map_anim}
+        # These keep their own time: a request here never waits for a calculation, and the map never holds one up.
+        self.free = {"/api/live", "/api/health", "/api/map", "/api/map/anim"}
+        self.map_lock, self.anim = threading.Lock(), None
+        pressure_map.set_centre(cfg.lat, cfg.lon, Path(cfg.data) / "map_coast.json")
 
     def start(self):
         self.listener.start()
         self.sources.start()
+        threading.Thread(target=self.draw_maps, daemon=True, name="maps").start()
 
     # ---- answers
     def live(self, q):
@@ -100,7 +109,7 @@ class App:
             if abs(air["time"][i] - t) < 7200:
                 quality = {k: v[i] for k, v in air.items()}
         return {"now": n, "insights": self.insights.all(), "hours": hours, "today": f["days"][0] if f and f["days"] else None,
-                "day": self.analysis.history(int(t) - 86400, int(t) + 60), "air": quality, "nowcast": nowcast, "rain": self.rain_next(q),
+                "day": self.analysis.history(int(t) - 86400, int(t) + 60), "air": quality, "measured": self.measured(), "nowcast": nowcast, "rain": self.rain_next(q),
                 "warnings": {**warnings, "at": at} if warnings else None, "place": self.cfg.tz_name}
 
     def forecast(self, q):
@@ -136,7 +145,24 @@ class App:
         blank = [None] * len(AIR)
         return {"time": times, "values": {k: [rows.get(t, blank)[i] for t in times] for i, k in enumerate(AIR)},
                 "fields": [{"key": k, "name": n, "unit": u, "bands": b} for k, n, u, b in AIR_FIELDS], "daily": daily,
-                "forecastFrom": min(ahead, default=None), "first": ends["a"]}
+                "measured": self.measured(), "forecastFrom": min(ahead, default=None), "first": ends["a"]}
+
+    def measured(self):
+        """The latest real reading of each pollutant, from the nearest monitor that has one."""
+        near, out = self.store.near(int(time.time()) - 6 * 3600), {}
+        for s in self.store.get("sites")[0] or []:
+            for k in s.get("series") or {}:
+                v = near.get((s["id"], k))
+                if v and k not in out:
+                    out[k] = {"value": v[max(v)], "at": max(v), "site": s["name"], "km": s["km"]}
+        return out
+
+    def compare(self, q):
+        """The station and the forecasts against real measurements nearby."""
+        days = int(q.get("days") or 30)
+        if days not in (7, 30, 90, 180):
+            raise ValueError("bad range")
+        return self.analysis.compare(days)
 
     def rain(self, q):
         """When rain should start or stop, and the next four hours in five-minute steps."""
@@ -158,6 +184,37 @@ class App:
         """For the map: when the radar pictures were taken, and how the rain is moving (zoom 7 pixels a minute)."""
         d = self.store.get("radar")[0] or {}
         return {"here": self.cfg.here, "frames": [f["ts"] for f in d.get("frames") or []], "move": d.get("px"), "rain": self.rain(q)}
+
+    # ---- the pressure and rain map
+    @staticmethod
+    def grid(url):
+        return json.loads(fetch(url, timeout=20))
+
+    def map_rain(self):
+        d = self.store.get("radar")[0]
+        if not d or not d.get("frames") or time.time() - d["ts"] > radar.OLD:
+            raise ValueError("no recent picture")
+        ts = d["frames"][-1]["ts"]
+        return ts, pressure_map.rain_spans(lambda x, y: self.sources.tiles.tile(ts, radar.ZOOM, x, y))
+
+    def map(self, q):
+        frame = int(q.get("f") or 0)
+        with self.map_lock:
+            return pressure_map.map_frame(frame, self.grid, home=self.cfg.here, rain=self.map_rain)
+
+    def map_anim(self, q):
+        """The last one drawn, so nothing waits while the next is being drawn."""
+        return self.anim or {"step": pressure_map.ANIM_STEP_MIN, "frames": [], "error": "The first one is still being drawn"}
+
+    def draw_maps(self):
+        """The animation takes a minute or so to draw, so it is kept ready."""
+        while True:
+            try:
+                pressure_map.warm(self.grid)
+                self.anim = pressure_map.anim_frames(self.grid)
+            except Exception as e:  # tried again in ten minutes; the old one is still there
+                log.warning("Could not draw the pressure map: %s", e)
+            time.sleep(600 if self.anim and self.anim["frames"] else 120)
 
     def current_warnings(self):
         w, at = self.store.get("warnings")
@@ -260,7 +317,7 @@ def handler(app):
                 route = app.routes.get(url.path)
                 if not route:
                     return self.reply(404, b'{"error":"not found"}')
-                if url.path in ("/api/live", "/api/health"):
+                if url.path in app.free:
                     body = route(q)
                 else:
                     with app.lock:

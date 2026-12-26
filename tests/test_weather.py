@@ -11,10 +11,12 @@ from zoneinfo import ZoneInfo
 
 sys.path[:0] = [str(Path(__file__).parent.parent / "app"), str(Path(__file__).parent.parent / "tools")]
 import calc  # noqa: E402
+import nearby  # noqa: E402
+import pressure_map  # noqa: E402
 import radar  # noqa: E402
 from analysis import Analysis  # noqa: E402
 from server import App  # noqa: E402
-from sources import Sources, order, read_warning, shift_back  # noqa: E402
+from sources import HOURLY, STALE, Sources, bright_sky, order, read_warning, shift_back  # noqa: E402
 from station import Cloud, Listener, gaps, parse  # noqa: E402
 from store import AIR, Store  # noqa: E402
 
@@ -156,11 +158,35 @@ class AirHistory(Base):
             asked.update(p)
             return {"hourly": air(day - 7 * 86400, 12 * 24)}
         s.om = om
+        self.store.put("air_history", True)
         s.air()
         doc = self.store.get("air")[0]
         self.assertEqual((asked["past_days"], doc["time"][0], len(doc["time"])), (7, day - 86400, 6 * 24))
         self.assertEqual(len(doc["ozone"]), 6 * 24)
         self.assertGreaterEqual(len(self.store.air(0, 1 << 40)), 7 * 24)
+
+    def test_first_fetch_goes_further_back(self):
+        s = Sources(self.store, cfg(), SimpleNamespace(serial=""))
+        day, asked = int(time.time()) // 86400 * 86400, []
+        s.om = lambda host, path, **p: asked.append(p["past_days"]) or {"hourly": air(day - p["past_days"] * 86400, (p["past_days"] + 5) * 24)}
+        s.air()
+        s.air()
+        self.assertEqual(asked, [92, 7])
+        self.assertEqual(self.store.get("air")[0]["time"][0], day - 86400)
+
+    def test_older_database_gains_the_new_columns(self):
+        import sqlite3
+        path = str(Path(self.dir.name) / "old.db")
+        db = sqlite3.connect(path)
+        old = AIR[:11]
+        db.execute(f"CREATE TABLE air(ts,{','.join(old)}, PRIMARY KEY(ts)) WITHOUT ROWID")
+        db.execute(f"INSERT INTO air VALUES({','.join('5' * 12)})")
+        db.commit()
+        db.close()
+        store = Store(path)
+        self.addCleanup(store.db.close)
+        store.add_air(air(3600, 1, dust=[7.0]), 7200)
+        self.assertEqual([(x["ozone"], x["dust"]) for x in store.air(0, 7200)], [(5, None), (1.0, 7.0)])
 
 
 class WarningHistory(Base):
@@ -393,6 +419,236 @@ class Rain(Base):
         self.assertTrue(9 <= small["in"] <= 15, small)
         self.assertLess(len(json.dumps(small)), 300)
         self.assertEqual(app.rain({})["radar"]["from"], "W")
+
+
+def sky(ts, **k):
+    return {"timestamp": datetime.fromtimestamp(ts, UTC).isoformat(), "temperature": 283.15, "dew_point": 280.15, "relative_humidity": None,
+            "precipitation": 0.0, "pressure_msl": 101380, "sunshine": 0, "wind_direction": 200, "wind_speed": 5.0, "cloud_cover": 100,
+            "visibility": 9000, "wind_gust_speed": 9.0, "precipitation_probability": None, "solar": 360000, "icon": "cloudy", **k}
+
+
+class Backup(Base):
+    def setUp(self):
+        super().setUp()
+        self.t0 = int(time.time()) // 86400 * 86400 - 86400
+
+    def doc(self, hours, temp):
+        return {"time": [self.t0 + i * 3600 for i in range(hours)], **{k: [temp if k == "temperature_2m" else 0] * hours for k in HOURLY}}
+
+    def put(self, name, body, age):
+        self.store.put(name, body)
+        self.store.db.execute("UPDATE docs SET at=? WHERE name=?", (int(time.time()) - age, name))
+
+    def test_units_and_hours(self):
+        out = bright_sky([sky(self.t0), sky(self.t0 + 3600, precipitation=1.5, wind_gust_speed=12.0, icon="rain"), sky(self.t0 + 7200)], cfg())
+        self.assertEqual(out["time"], [self.t0, self.t0 + 3600])
+        self.assertEqual((out["temperature_2m"][0], out["pressure_msl"][0], out["shortwave_radiation"][0]), (10.0, 1013.8, 100.0))
+        self.assertEqual((out["precipitation"], out["wind_gusts_10m"]), ([1.5, 0.0], [12.0, 9.0]))  # stamped with the hour's end
+        self.assertAlmostEqual(out["relative_humidity_2m"][0], 82, delta=1)
+        self.assertEqual(set(out), {"time", *HOURLY})
+
+    def test_missing_values_are_kept_missing(self):
+        blank = {k: None for k in sky(self.t0) if k != "timestamp"}
+        out = bright_sky([sky(self.t0, **blank)] * 2, cfg())
+        self.assertIsNone(out["temperature_2m"][0])
+        self.assertIsNone(out["weather_code"][0])
+
+    def test_only_used_while_the_forecast_is_old(self):
+        self.put("backup", self.doc(240, 5), 60)
+        self.put("forecast", self.doc(384, 9), 60)
+        f = Analysis(self.store, cfg()).forecast()
+        self.assertEqual((f["source"], f["hours"][30]["raw"], len(f["days"])), ("open-meteo", 9, 14))
+        self.put("forecast", self.doc(384, 9), STALE + 60)
+        f = Analysis(self.store, cfg()).forecast()
+        self.assertEqual((f["source"], f["hours"][30]["raw"], f["hours"][-1]["raw"], len(f["days"])), ("bright-sky", 5, 9, 14))
+
+    def test_backup_with_no_forecast_at_all(self):
+        rows = [sky(self.t0 + i * 3600) for i in range(240)]
+        app = App(cfg(data=self.dir.name, serial=""), listen=False)
+        self.addCleanup(app.store.db.close)
+        app.store.put("backup", bright_sky(rows, cfg()))
+        got = app.forecast({})
+        self.assertEqual(got["source"], "bright-sky")
+        self.assertGreater(len(got["days"]), 7)
+        app.now({})  # the findings cope with what the backup lacks
+
+    def test_fetched_only_when_needed(self):
+        import sources
+        asked, s = [], Sources(self.store, cfg(), None)
+        old, sources.fetch = sources.fetch, lambda url, *a, **k: asked.append(url) or json.dumps({"weather": [sky(self.t0), sky(self.t0 + 3600)]}).encode()
+        self.addCleanup(setattr, sources, "fetch", old)
+        self.put("forecast", self.doc(384, 9), 60)
+        s.backup()
+        self.assertEqual(asked, [])
+        self.put("forecast", self.doc(384, 9), STALE + 60)
+        s.backup()
+        s.backup()  # an hour between requests
+        self.assertEqual(len(asked), 1)
+
+
+def pressure(url):
+    """A made-up grid: pressure falls to the north-east."""
+    from urllib.parse import parse_qs, urlsplit
+    q = parse_qs(urlsplit(url).query)
+    t0 = int(time.time()) // 3600 * 3600 - 3600
+    times = [t0 + i * 3600 for i in range(60)]
+    return [{"hourly": {"time": times, "pressure_msl": [1013 - (float(a) - 51) * 2 - float(b)] * 60, "temperature_850hPa": [2.0] * 60,
+                        "relative_humidity_850hPa": [70] * 60, "wind_speed_850hPa": [9] * 60, "wind_direction_850hPa": [350] * 60}}
+            for a, b in zip(q["latitude"][0].split(","), q["longitude"][0].split(","), strict=True)]
+
+
+class PressureMap(Base):
+    def setUp(self):
+        super().setUp()
+        square = [[-1.0, 51.0], [0.5, 51.0], [0.5, 52.0], [-1.0, 52.0], [-1.0, 51.0]]
+        (Path(self.dir.name) / "map_coast.json").write_text(json.dumps({"land": [square], "coast": [square]}))
+        self.app = App(cfg(data=self.dir.name, serial="", here=(51.5, -0.1), lat=51.5, lon=-0.1), listen=False)
+        self.addCleanup(self.app.store.db.close)
+        pressure_map._grid.update(at=0.0, values=None)
+        self.app.grid = pressure
+
+    def test_frame(self):
+        out = self.app.map({})
+        self.assertTrue(out["isobars"] and out["land"] and out["coast"])
+        self.assertEqual((out["w"], out["h"], out["error"], len(out["frames"])), (392, 172, "", 4))
+        self.assertAlmostEqual(out["home"][0], 196, delta=2)
+        self.assertIn("no recent picture", out["radarError"])  # the map still works without the radar
+
+    def test_no_coast_file(self):
+        pressure_map.set_centre(51.5, -0.1, Path(self.dir.name) / "none.json")
+        out = self.app.map({})
+        self.assertTrue(out["isobars"])
+        self.assertEqual(out["coast"], [])
+
+    def test_rain(self):
+        ts = int(time.time())
+        self.app.store.put("radar", {"ts": ts, "host": "https://t.rainviewer.com", "frames": [{"ts": ts, "path": "/p"}]})
+        self.app.sources.tiles.get = lambda url: png(256, 256, [(0, 220, 255, 255)] * 256 * 256)
+        out = self.app.map({})
+        self.assertEqual((len(out["rain"]), out["rain"][0], out["radarTime"]), (172, [0, 0, 391, 2], ts))
+
+    def test_contour_of_a_slope_is_one_straight_line(self):
+        lines = pressure_map.contour([[1000 + c for c in range(5)] for _ in range(4)], 1002.5)
+        self.assertEqual((len(lines), len(lines[0])), (1, 4))
+        self.assertTrue(all(abs(c - 2.5) < 1e-9 for _, c in lines[0]))
+
+    def test_cold_air_moving_into_warm_is_a_cold_front(self):
+        import math
+        lons = pressure_map.GRID_LONS
+        mid = lons[len(lons) // 2]
+
+        def grid(url):
+            out = []
+            for la in pressure_map.GRID_LATS:
+                for lo in lons:  # warm to the east, with a sharp change in the middle, and wind from the west
+                    out.append({"hourly": {"time": [0, 360000], "pressure_msl": [1000 + la - 50] * 2, "wind_direction_850hPa": [270] * 2,
+                                           "temperature_850hPa": [8 / (1 + math.exp(-(lo - mid) * 2.5))] * 2,
+                                           "relative_humidity_850hPa": [70] * 2, "wind_speed_850hPa": [15] * 2}})
+            return out
+        pressure_map.fetch_grid(grid)
+        fronts = pressure_map.fronts_at(356400)
+        self.assertEqual({f["t"] for f in fronts}, {"cold"})
+        xs = fronts[0]["pts"][0::2]
+        self.assertLess(abs(sum(xs) / len(xs) - pressure_map.project(mid, 51.5)[0]), 25)
+
+    def test_no_pressure_forecast(self):
+        def down(url):
+            raise RuntimeError("down")
+        self.app.grid = down
+        out = self.app.map({"f": "2"})
+        self.assertEqual(out["isobars"], [])
+        self.assertIn("down", out["error"])
+
+    def test_animation(self):
+        old, pressure_map.ANIM_HOURS = pressure_map.ANIM_HOURS, 1
+        self.addCleanup(setattr, pressure_map, "ANIM_HOURS", old)
+        self.assertEqual(self.app.map_anim({})["frames"], [])  # answers at once, before there is one
+        self.app.anim = pressure_map.anim_frames(pressure)
+        out = self.app.map_anim({})
+        self.assertEqual([f["m"] for f in out["frames"]], [0, 30, 60])
+        self.assertEqual(out["frames"][0]["label"], "Now")
+
+
+class Nearby(Base):
+    H0 = int(time.time()) // 3600 * 3600 - 100 * 3600
+
+    def test_airports_keep_one_that_never_closes(self):
+        place = lambda i, lat, **k: {"id": i, "properties": {"sname": i, "elevation": 10, "archive_end": None, **k}, "geometry": {"coordinates": [0, lat]}}  # noqa: E731
+        sites = [place("AAAA", 51.1), place("BBBB", 51.15), place("CCCC", 51.2), place("DDDD", 51.3), place("GONE", 51.0, archive_end="2020"), place("FARR", 60)]
+        def get(url):
+            if "geojson" in url:
+                return json.dumps({"features": sites}).encode()
+            rows = [f"{i},{datetime.fromtimestamp(self.H0 - 86400 * 3 + h * 3600, UTC):%Y-%m-%d %H:%M},10,5,70,200,10,30.00"
+                    for i in ("AAAA", "BBBB", "CCCC", "DDDD") for h in range(168) if i == "DDDD" or h % 24 > 8]
+            return ("station,valid,tmpc,dwpc,relh,drct,sknt,alti\n" + "\n".join(rows)).encode()
+        got = nearby.airports(get, (51.0, 0.0))
+        self.assertEqual([(s["id"], s["km"], s["round"]) for s in got], [("AAAA", 11, False), ("BBBB", 17, False), ("DDDD", 33, True)])
+
+    def test_airport_units(self):
+        text = b"station,valid,tmpc,dwpc,relh,drct,sknt,alti\nAAAA,2026-12-01 10:20,9,5,70,200,10,30.00\nAAAA,2026-12-01 10:50,10,,,,20,\n"
+        got = {k: v for _, _, k, v in nearby.weather(lambda u: text, ["AAAA"], 0, 3600)}
+        self.assertEqual(got, {"temp": 9.5, "rh": 70, "wind": 7.72, "pres": 1015.92})
+        with self.assertRaises(RuntimeError):
+            nearby.weather(lambda u: b"Too many requests", ["AAAA"], 0, 3600)
+
+    def test_rain_belongs_to_the_quarter_before_its_stamp(self):
+        rows = [("10:00", 9), ("10:15", 1), ("10:30", 1), ("10:45", 0), ("11:00", 0.5), ("11:15", 4), ("11:30", None)]
+        body = {"items": [{"dateTime": f"2026-12-01T{t}:00", "value": v} for t, v in rows]}
+        got = nearby.rain(lambda u: json.dumps(body).encode(), "g", 0, 86400)
+        self.assertEqual([(datetime.fromtimestamp(ts, UTC).hour, v) for _, ts, _, v in got], [(10, 2.5)])  # part hours are left out
+
+    def test_monitors(self):
+        now = time.time() * 1000
+        series = lambda i, p, name, lat, at=now, uom="ug.m-3": {  # noqa: E731
+            "id": i, "label": f"http://x/pollutant/{p} 99 - {name}-Something (air), {name}-Something (air)", "uom": uom,
+            "station": {"geometry": {"coordinates": [lat, 0.0, "NaN"]}}, "lastValue": {"timestamp": at, "value": 1}}
+        body = [series(1, 5, "Town Park", 51.05), series(2, 10, "Town Park", 51.05, uom="mg.m-3"), series(3, 7, "Closed", 51.01, at=0),
+                series(4, 9, "Town Park", 51.05), series(5, 7, "Far", 58.0)]
+        got = nearby.monitors(lambda u: json.dumps(body).encode(), (51.0, 0.0))
+        self.assertEqual([(s["name"], s["series"]) for s in got], [("Town Park", {"pm10": ["1", 1], "carbon_monoxide": ["2", 1000]})])
+        body = {"values": [{"timestamp": 7200000, "value": 0.3}, {"timestamp": 10800000, "value": -99.0}, {"timestamp": 14400000, "value": "NaN"}]}
+        got = nearby.air(lambda u: json.dumps(body).encode(), {"id": "a", "series": {"carbon_monoxide": ["2", 1000]}}, 0, 86400)
+        self.assertEqual(got, [("a", 3600, "carbon_monoxide", 300.0)])
+
+    def test_compare(self):
+        app = App(cfg(data=self.dir.name, serial=""), listen=False)
+        self.addCleanup(app.store.db.close)
+        hours = [self.H0 + i * 3600 for i in range(72)]
+        app.store.import_hours([{"ts": t, "temp": 10, "rh": 80, "pres": 1000, "wind": 1, "gust": 2, "rain": 0.5} for t in hours])
+        app.store.add_fc([(t, "ukmo_seamless", 1, 11, 1.0, 4, 8) for t in hours])
+        app.store.add_air(air(self.H0, 72), int(time.time()))
+        app.store.put("sites", [{"id": "AP", "kind": "weather", "name": "Airport", "km": 9, "elevation": cfg().elevation + 200, "round": True},
+                                 {"id": "g", "kind": "rain", "name": "Gauge", "km": 3},
+                                 {"id": "air:P", "kind": "air", "name": "Park", "km": 4, "series": {"pm10": ["1", 1], "ozone": ["2", 1]}}])
+        app.store.add_near([("AP", t, "temp", 8) for t in hours] + [("g", t, "rain", 1.0) for t in hours[:48]] + [("air:P", t, "pm10", 3) for t in hours])
+        d = app.compare({"days": "7"})
+        temp = d["weather"][0]
+        self.assertEqual(temp["sites"], [{"id": "AP", "hours": 72, "mine": 10, "theirs": 9.3, "bias": 0.7, "mae": 0.7}])  # moved down 200 m
+        self.assertEqual((temp["forecast"]["bias"], temp["series"][0]), (-1, [self.H0, 10, 9.3, 11]))
+        self.assertEqual(d["rain"]["sites"], [{"id": "g", "hours": 48, "mine": 24.0, "theirs": 48.0}])
+        self.assertEqual((len(d["rain"]["series"]), d["rain"]["series"][0]), (48, [self.H0, 0.5, 1.0, 1.0]))
+        self.assertEqual([(x["key"], x["model"]["bias"]) for x in d["air"]], [("pm10", -2)])
+        self.assertTrue(app.compare({"days": "90"})["daily"])
+        self.assertEqual(app.air({})["measured"], {})  # nothing in the last six hours
+        with self.assertRaises(ValueError):
+            app.compare({"days": "5"})
+
+    def test_compare_with_nothing_nearby(self):
+        d = Analysis(self.store, cfg()).compare(30)
+        self.assertEqual((d["sites"], d["air"], d["rain"]["sites"]), ([], [], []))
+
+    def test_one_failure_keeps_the_rest(self):
+        import sources
+        s = Sources(self.store, cfg(), None)
+        known = {"id": "g", "kind": "rain", "name": "Gauge", "km": 3}
+        self.store.put("sites", [known])
+        def down(*a, **k):
+            raise RuntimeError("down")
+        old, sources.fetch = sources.fetch, down
+        self.addCleanup(setattr, sources, "fetch", old)
+        with self.assertRaises(RuntimeError):
+            s.sites()
+        self.assertEqual(self.store.get("sites")[0], [known])
 
 
 class Import(unittest.TestCase):

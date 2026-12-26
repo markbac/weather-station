@@ -7,9 +7,10 @@ import time
 from collections import defaultdict, deque
 from datetime import date, datetime, timedelta
 
+import nearby
 from calc import (abs_humidity, clear_sky, code_info, compass, dew_point, feels_like, mean, moon, quantile, sea_level,
                   sun_times, vpd)
-from sources import LEADS, MODELS
+from sources import DAYS, LEADS, MODELS, STALE
 
 NAMES = {**MODELS, "tempest": "Tempest"}
 WET_DAY = 1.0  # mm
@@ -317,9 +318,14 @@ class Analysis:
 
     def _forecast(self):
         f, at = self.store.get("forecast")
+        models, _ = self.store.get("models")
+        other, other_at = self.store.get("backup")
+        source = "open-meteo"
+        if other and time.time() - (at or 0) > STALE and other_at > (at or 0):
+            # The backup's hours, with the old forecast before and beyond them. The models are as old, so they are left out.
+            f, at, source, models = self._join(f, other), other_at, "bright-sky", None
         if not f:
             return None
-        models, _ = self.store.get("models")
         tempest, _ = self.store.get("tempest_forecast")
         corr = self.scores()["corrections"]
         idx = {t: i for i, t in enumerate(models["time"])} if models else {}
@@ -361,8 +367,17 @@ class Analysis:
         ens, _ = self.store.get("ensemble")
         blend = self.scores()["blend"]
         nudge = self._nudge(hours, blend["fade"]) if blend else None
-        return {"at": at, "nudge": nudge, "hours": hours, "days": self._days(hours, {e["d"]: e for e in ens or []}, models, idx),
+        return {"at": at, "source": source, "nudge": nudge, "hours": hours, "days": self._days(hours, {e["d"]: e for e in ens or []}, models, idx),
                 "corrected": bool(corr), "wind_ratio": self.wind_ratio(), "names": NAMES}
+
+    @staticmethod
+    def _join(old, new):
+        if not old:
+            return new
+        first, last = new["time"][0], new["time"][-1]
+        early = [i for i, t in enumerate(old["time"]) if t < first]
+        late = [i for i, t in enumerate(old["time"]) if t > last]
+        return {k: [v[i] for i in early] + new[k] + [v[i] for i in late] for k, v in old.items()}
 
     def wind_ratio(self):
         return self.scores()["wind"]
@@ -383,7 +398,7 @@ class Analysis:
         for h in hours:
             groups[self.local(h["ts"]).date()].append(h)
         for d, hs in sorted(groups.items()):
-            if d < today or len(hs) < 20 or len(out) == 10:
+            if d < today or len(hs) < 20 or len(out) == DAYS:
                 continue
             ahead = [h for h in hs if h["ts"] + 3600 > now]
             highs, lows, rain = [h["temp"] for h in ahead], [h["temp"] for h in ahead], sum(h["rain"] or 0 for h in ahead)
@@ -424,6 +439,21 @@ class Analysis:
             return max(bad, key=lambda c: code_info(c)[2])
         dry = [c for c in codes if code_info(c)[2] < 6] or codes
         return max(sorted(set(dry)), key=dry.count)
+
+    # ---- against real measurements nearby
+    def compare(self, days: int):
+        return self.cached(f"compare{days}", 900, lambda: self._compare(days))
+
+    def _compare(self, days):
+        start = self.day_start(self.today() - timedelta(days=days))
+        mine = {h["ts"]: {**h, "pres": sea_level(h["pres"], self.cfg.elevation)} for h in map(dict, self.store.hours(start))}
+        ranked = sorted((m for m in self.scores()["models"] if m["lead"] == 1), key=lambda m: m["mae"])
+        best = ranked[0]["model"] if ranked else None
+        ahead = {x["ts"]: dict(x) for x in self.store.q("SELECT * FROM fc WHERE model=? AND lead=1 AND ts>=? AND ts<?", best, start, time.time())}
+        modelled = {x["ts"]: dict(x) for x in self.store.air(start, int(time.time()))}
+        out = nearby.compare(self.store.get("sites")[0] or [], self.store.near(start), mine, ahead, modelled, self.cfg.elevation,
+                             (lambda t: self.day_start(self.local(t).date())) if days > 31 else None)
+        return {"days": days, "from": start, "daily": days > 31, "forecast": NAMES.get(best), **out}
 
     # ---- best times for things
     def activities(self):

@@ -14,7 +14,8 @@ HOUR = ["ts", "temp", "tmin", "tmax", "rh", "pres", "wind", "gust", "wx", "wy", 
         "ldist", "n", "src"]
 FC = ["ts", "model", "lead", "temp", "rain", "wind", "gust"]
 AIR = ["european_aqi", "pm2_5", "pm10", "ozone", "nitrogen_dioxide", "alder_pollen", "birch_pollen", "grass_pollen",
-       "mugwort_pollen", "ragweed_pollen", "olive_pollen"]
+       "mugwort_pollen", "ragweed_pollen", "olive_pollen",
+       "carbon_monoxide", "sulphur_dioxide", "nitrogen_monoxide", "ammonia", "dust"]  # new ones go at the end
 FULL_HOUR = 45  # minutes of live readings that outrank an imported hour
 
 SCHEMA = f"""
@@ -25,6 +26,7 @@ CREATE TABLE IF NOT EXISTS events(ts, kind, data, PRIMARY KEY(ts, kind)) WITHOUT
 CREATE TABLE IF NOT EXISTS air(ts,{",".join(AIR)}, PRIMARY KEY(ts)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS warnings(id INTEGER PRIMARY KEY, region, level, kind, title, text, link, first, last);
 CREATE INDEX IF NOT EXISTS warnings_last ON warnings(last);
+CREATE TABLE IF NOT EXISTS near(site, field, ts, value, PRIMARY KEY(site, field, ts)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS docs(name PRIMARY KEY, at, body) WITHOUT ROWID;
 """
 
@@ -37,6 +39,10 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript(SCHEMA)
+        have = {x["name"] for x in self.db.execute("PRAGMA table_info(air)")}
+        for k in AIR:  # a database from an older version
+            if k not in have:
+                self.db.execute(f"ALTER TABLE air ADD COLUMN {k}")
         self.version = 0  # goes up whenever hourly data or past forecasts change
 
     def q(self, sql, *args):
@@ -130,6 +136,18 @@ class Store:
 
     def air(self, start, end):
         return self.q("SELECT * FROM air WHERE ts>=? AND ts<? ORDER BY ts", start, end)
+
+    # ---- measurements nearby
+    def add_near(self, rows: list[tuple]) -> None:
+        """Rows of (site, hour, field, value)."""
+        with self.lock, self.db:
+            self.db.executemany("INSERT OR REPLACE INTO near(site,ts,field,value) VALUES(?,?,?,?)", rows)
+
+    def near(self, start) -> dict:
+        out = {}
+        for r in self.q("SELECT site,field,ts,value FROM near WHERE ts>=?", start):
+            out.setdefault((r["site"], r["field"]), {})[r["ts"]] = r["value"]
+        return out
 
     # ---- weather warnings
     def log_warnings(self, region: str, items: list[dict], now: int, previous: int | None) -> None:

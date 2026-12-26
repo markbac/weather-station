@@ -137,6 +137,7 @@ tr.best td { font-weight: 650; }
 .day small { color: var(--ink2); display: block; }
 .when td { white-space: nowrap; }
 
+@media (max-width: 1240px) { nav { order: 3; flex-basis: 100%; } .prefs { margin-left: auto; } }
 @media (max-width: 1100px) { .hero { grid-template-columns: 1fr 1fr; } .hero > :last-child { grid-column: 1 / -1; } }
 @media (max-width: 760px) {
   header { position: static; } nav { order: 3; flex-basis: 100%; } .prefs { margin-left: auto; } .prefs label { font-size: 0; } .prefs select { font-size: 14px; }

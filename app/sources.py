@@ -1,4 +1,4 @@
-"""Forecasts and reference data: Open-Meteo, Met Office warnings and, with a token, Tempest's own forecast.
+"""Forecasts and reference data: Open-Meteo (Bright Sky if it is down), Met Office warnings and, with a token, Tempest's own forecast.
 
 Open-Meteo sees the position in LATITUDE/LONGITUDE, which is kept rounded to 0.1 degree (about 10 km).
 Rows are stored by the hour they START. Open-Meteo stamps rain, gusts and sunlight with the hour's END, so those
@@ -18,8 +18,9 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import UTC, date, datetime, timedelta
 
+import nearby
 import radar
-from calc import quantile
+from calc import feels_like, quantile, sat_vp, sun_times
 from station import Cloud, gaps, number
 from store import AIR
 
@@ -34,6 +35,8 @@ HOURLY = ["temperature_2m", "relative_humidity_2m", "dew_point_2m", "apparent_te
 BACKWARD = {"precipitation", "wind_gusts_10m", "shortwave_radiation", "sunshine_duration", "snowfall",
             "et0_fao_evapotranspiration", "precipitation_probability"}  # cover the hour before their time stamp
 CLIMATE = ["temperature_2m_max", "temperature_2m_min", "temperature_2m_mean", "precipitation_sum", "wind_gusts_10m_max"]
+DAYS = 14  # of forecast
+STALE = 3 * 3600  # a forecast older than this is replaced by the backup, until a new one comes
 LEVELS = ["red", "amber", "yellow", ""]
 
 
@@ -70,6 +73,46 @@ def shift_back(hourly: dict, names) -> dict:
     return out
 
 
+def bright_sky(rows: list[dict], cfg) -> dict:
+    """Bright Sky's hours with Open-Meteo's names and units, each by the hour it starts. What it lacks is None."""
+    out = {k: [] for k in ["time", *HOURLY]}
+    suns: dict[date, tuple] = {}
+
+    def less(v, by, scale=1):
+        return None if v is None else round((v - by) * scale, 1)
+
+    for w in rows:
+        at = datetime.fromisoformat(w["timestamp"])
+        ts, temp, dew, wind = int(at.timestamp()), less(w["temperature"], 273.15), less(w["dew_point"], 273.15), w["wind_speed"]
+        if at.date() not in suns:
+            suns[at.date()] = sun_times(at.date(), cfg.lat, cfg.lon)
+        rise, sset = suns[at.date()]
+        rh = w["relative_humidity"]
+        if rh is None and temp is not None and dew is not None:
+            rh = min(100, round(100 * sat_vp(dew) / sat_vp(temp)))
+        rain, cloud, icon = w["precipitation"], w["cloud_cover"], w["icon"] or ""
+        if icon in ("thunderstorm", "hail"):
+            code = 95
+        elif icon in ("snow", "sleet"):
+            code = 73 if icon == "snow" else 66
+        elif rain is not None and rain >= 0.1:
+            code = 61 if rain < 1 else 63 if rain < 4 else 65
+        elif icon == "fog":
+            code = 45
+        else:
+            code = None if cloud is None else 0 if cloud < 15 else 1 if cloud < 35 else 2 if cloud < 75 else 3
+        row = {"time": ts, "temperature_2m": temp, "relative_humidity_2m": rh, "dew_point_2m": dew,
+               "apparent_temperature": None if None in (temp, rh, wind) else round(feels_like(temp, rh, wind), 1),
+               "precipitation": rain, "precipitation_probability": w["precipitation_probability"], "weather_code": code,
+               "cloud_cover": cloud, "pressure_msl": less(w["pressure_msl"], 0, 0.01), "wind_speed_10m": wind,
+               "wind_gusts_10m": w["wind_gust_speed"], "wind_direction_10m": w["wind_direction"],
+               "shortwave_radiation": less(w["solar"], 0, 1 / 3600), "visibility": w["visibility"],
+               "is_day": int(bool(rise and rise <= ts < sset)), "sunshine_duration": w["sunshine"]}
+        for k in out:
+            out[k].append(row.get(k))
+    return shift_back(out, BACKWARD)
+
+
 class Sources(threading.Thread):
     def __init__(self, store, cfg, listener):
         super().__init__(name="sources", daemon=True)
@@ -78,10 +121,11 @@ class Sources(threading.Thread):
         self.state: dict[str, dict] = {}
         self.pictures: dict[int, bytes] = {}  # recent radar around the station, by time
         self.tiles = radar.Tiles(lambda url: fetch(url, timeout=20), self.shown)
-        self.jobs = [("forecast", 1800, self.forecast), ("models", 3600, self.models), ("nowcast", 900, self.nowcast),
+        self.jobs = [("forecast", 1800, self.forecast), ("backup", 900, self.backup), ("models", 3600, self.models), ("nowcast", 900, self.nowcast),
                      ("radar", 240, self.radar),
                      ("air", 3600, self.air), ("ensemble", 6 * 3600, self.ensemble), ("past", 12 * 3600, self.past),
-                     ("climate", 30 * 86400, self.climate), ("recent", 86400, self.recent)]
+                     ("climate", 30 * 86400, self.climate), ("recent", 86400, self.recent),
+                     ("sites", 7 * 86400, self.sites), ("nearby", 3600, self.nearby)]
         if cfg.warnings_region:
             self.jobs.insert(0, ("warnings", 600, self.warnings))
         if self.cloud:
@@ -128,12 +172,24 @@ class Sources(threading.Thread):
 
     # ---- current forecasts
     def forecast(self):
-        h = self.om("api", hourly=",".join(HOURLY), forecast_days=11, past_days=7)["hourly"]
+        h = self.om("api", hourly=",".join(HOURLY), forecast_days=DAYS + 1, past_days=7)["hourly"]
         self.store.put("forecast", shift_back(h, BACKWARD))
+
+    def backup(self):
+        """Another forecast, from Bright Sky, but only while Open-Meteo's is old."""
+        now = time.time()
+        if now - (self.store.get("forecast")[1] or 0) < STALE or now - (self.store.get("backup")[1] or 0) < 3600:
+            return
+        today = datetime.now(UTC).date()
+        body = json.loads(fetch("https://api.brightsky.dev/weather", {
+            "lat": self.cfg.lat, "lon": self.cfg.lon, "date": today.isoformat(), "units": "si",
+            "last_date": (today + timedelta(days=DAYS)).isoformat()}))
+        self.store.put("backup", bright_sky(body["weather"], self.cfg))
+        log.info("Open-Meteo's forecast is old, so Bright Sky's is used for now")
 
     def models(self):
         v = ["temperature_2m", "precipitation", "wind_speed_10m", "wind_gusts_10m"]
-        h = self.om("api", hourly=",".join(v), models=",".join(MODELS), forecast_days=10, past_days=1)["hourly"]
+        h = self.om("api", hourly=",".join(v), models=",".join(MODELS), forecast_days=DAYS + 1, past_days=1)["hourly"]
         back = {f"{x}_{m}" for x in ("precipitation", "wind_gusts_10m") for m in MODELS}
         self.store.put("models", shift_back(h, back))
 
@@ -167,13 +223,55 @@ class Sources(threading.Thread):
         return d.get("host"), {f["ts"]: f["path"] for f in d.get("frames") or []}
 
     def air(self):
-        h = self.om("air-quality-api", "/v1/air-quality", hourly=",".join(AIR), forecast_days=5, past_days=7)["hourly"]
+        past = 7 if self.store.get("air_history")[0] else 92  # once, to have something to compare with
+        h = self.om("air-quality-api", "/v1/air-quality", hourly=",".join(AIR), forecast_days=5, past_days=past)["hourly"]
         self.store.add_air(h, int(time.time()))
-        skip = 6 * 24  # the pages only need yesterday onwards; the rest is there to fill gaps in the history
+        self.store.put("air_history", True)
+        skip = (past - 1) * 24  # the pages only need yesterday onwards; the rest is there to fill gaps in the history
         self.store.put("air", {k: v[skip:] for k, v in h.items()})
 
+    # ---- real measurements nearby
+    def sites(self):
+        """Which airports, rain gauges and air monitors are nearest. If one list fails, the places already known are kept."""
+        old, out, wrong = self.store.get("sites")[0] or [], [], []
+        for kind, find in (("weather", lambda: nearby.airports(fetch, self.cfg.here)),
+                           ("rain", lambda: nearby.gauges(fetch, self.cfg.here, (self.cfg.lat, self.cfg.lon))),
+                           ("air", lambda: nearby.monitors(fetch, self.cfg.here))):
+            try:
+                out += find()
+            except Exception as e:  # each is a separate service
+                wrong.append(f"{kind}: {e}")
+                out += [s for s in old if s["kind"] == kind]
+        self.store.put("sites", out)
+        if wrong:
+            raise RuntimeError("; ".join(wrong))
+
+    def nearby(self):
+        """New readings from each place, and the last two days again as late ones arrive and others are corrected."""
+        now, wrong = int(time.time()), []
+        sites = self.store.get("sites")[0] or []
+        last = {r["site"]: r["b"] for r in self.store.q("SELECT site, MAX(ts) AS b FROM near GROUP BY site")}
+
+        def since(ids):
+            return max(now - self.cfg.score_days * 86400, min(last.get(i, 0) for i in ids) - 2 * 86400)
+
+        flying = [s["id"] for s in sites if s["kind"] == "weather"]
+        jobs = [("airports", lambda: nearby.weather(fetch, flying, since(flying), now))] if flying else []
+        for s in sites:
+            if s["kind"] == "rain":
+                jobs.append((s["name"], lambda s=s: nearby.rain(fetch, s["id"], since([s["id"]]), now)))
+            elif s["kind"] == "air":
+                jobs.append((s["name"], lambda s=s: nearby.air(fetch, s, since([s["id"]]), now)))
+        for name, job in jobs:
+            try:
+                self.store.add_near(job())
+            except Exception as e:  # the others may still answer
+                wrong.append(f"{name}: {e}")
+        if wrong:
+            raise RuntimeError("; ".join(wrong))
+
     def ensemble(self):
-        d = self.om("ensemble-api", "/v1/ensemble", models="ecmwf_ifs025", forecast_days=10, timezone=self.cfg.tz_name,
+        d = self.om("ensemble-api", "/v1/ensemble", models="ecmwf_ifs025", forecast_days=DAYS, timezone=self.cfg.tz_name,
                     timeformat="iso8601", daily="temperature_2m_max,temperature_2m_min,precipitation_sum")["daily"]
         out = []
         for i, day in enumerate(d["time"]):

@@ -86,7 +86,7 @@ class Insights:
                          f"The first rain in the forecast is {wet['rain'] or 0:.1f} mm that hour, with a "
                          f"{wet['pop'] or 0:.0f}% chance.", "forecast")
         else:
-            self.add("good", "clear", "No rain in sight", "Nothing is forecast in the next ten days.", "forecast")
+            self.add("good", "clear", "No rain in sight", "Nothing is forecast in the next two weeks.", "forecast")
 
     def cold(self, now, ahead):
         night = [h for h in ahead if h["ts"] < time.time() + 36 * 3600]

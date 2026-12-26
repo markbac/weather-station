@@ -105,11 +105,47 @@ pages.now = async () => {
       tile("Sunlight", fix(n.solar), "W/m²", `${none(n.clear) ? "" : n.clear + "% of a clear sky. "}${fix(n.solar_today, 2)} kWh/m² today`, "", spark(c("solar"), col.solar, { min: 0, least: 50 })),
       tile("UV index", fix(n.uv, 1), "", `Highest today ${fix(n.uv_today, 1)}`, n.uv >= 8 ? "Very high" : n.uv >= 6 ? "High" : n.uv >= 3 ? "Moderate" : "Low", spark(c("uv"), col.uv, { min: 0, least: 1 })),
       tile("Lightning", fix(n.strikes3h), n.strikes3h === 1 ? "strike in 3 h" : "strikes in 3 h", n.strike ? `Latest about ${fix(n.strike.km)} km away` : "Detected up to 40 km away"),
-      d.air && tile("Air quality", fix(aq), "index", `PM2.5 ${fix(d.air.pm2_5)}, ozone ${fix(d.air.ozone)}, NO₂ ${fix(d.air.nitrogen_dioxide)} µg/m³ (modelled, not measured)`, aqWord))),
+      d.air && tile("Air quality", fix(aq), "index", `PM2.5 ${fix(d.air.pm2_5)}, ozone ${fix(d.air.ozone)}, NO₂ ${fix(d.air.nitrogen_dioxide)} µg/m³ (modelled for here)`, aqWord), measuredTile(d.measured))),
   ];
 };
 
 // ---- Rain
+/** Isobars, highs, lows and estimated fronts, every half hour for two days. */
+function pressureMap() {
+  const box = h("div", { class: "card" }, h("p", { class: "muted" }, "Loading"));
+  Promise.all([api("map?f=0"), api("map/anim")]).then(([m, a]) => {
+    const frames = a.frames.length ? a.frames : [m], xy = (p) => p.reduce((o, v, i) => o + (i % 2 ? "," : i ? " " : "") + v, "");
+    if (m.error && !m.isobars.length) return box.replaceChildren(h("p", { class: "muted" }, m.error));
+    const land = m.land.map((r) => { let d = ""; for (let i = 1; i < r.length; i += 2) d += `M${r[i]} ${r[0]}h${r[i + 1] - r[i] + 1}v1H${r[i]}z`; return d; }).join("");
+    const wet = ["", "", "var(--s1)", "var(--s1)", "var(--s5)", "var(--s7)"], rain = (m.rain || []).flatMap((r) => { const o = []; for (let i = 1; i < r.length; i += 3) if (r[i + 2] > 1) o.push(s("rect", { x: r[i], y: r[0], width: r[i + 1] - r[i] + 1, height: 1, fill: wet[r[i + 2]], opacity: 0.35 + r[i + 2] / 10 })); return o; });
+    const COL = { cold: "#2f7be0", warm: "#e0453f", stat: "#8f5bd0" };
+    const front = (f) => {
+      const out = [s("polyline", { points: xy(f.pts), fill: "none", stroke: COL[f.t], "stroke-width": 2 })];
+      for (let i = 0, run = 10; i + 3 < f.pts.length; i += 2) {
+        const [x, y, u, v] = f.pts.slice(i, i + 4), len = Math.hypot(u - x, v - y) || 1, ux = (u - x) / len, uy = (v - y) / len, nx = -uy * f.s, ny = ux * f.s;
+        for (; run < len; run += 22) { const cx = x + ux * run, cy = y + uy * run; out.push(f.t === "warm" ? s("path", { d: `M${cx - ux * 4} ${cy - uy * 4}Q${cx - ux * 4 + nx * 7} ${cy - uy * 4 + ny * 7} ${cx + nx * 5} ${cy + ny * 5}T${cx + ux * 4} ${cy + uy * 4}z`, fill: COL[f.t] }) : s("path", { d: `M${cx - ux * 4} ${cy - uy * 4}L${cx + nx * 6} ${cy + ny * 6}L${cx + ux * 4} ${cy + uy * 4}z`, fill: COL[f.t] })); }
+        run -= len;
+      }
+      return out;
+    };
+    const layer = s("g"), label = h("b"), slide = h("input", { type: "range", min: 0, max: frames.length - 1, value: 0, "aria-label": "Time shown", style: "flex:1" });
+    const show = () => {
+      const f = frames[+slide.value]; label.textContent = f.label; slide.setAttribute("aria-valuetext", f.label);
+      layer.replaceChildren(...(+slide.value ? [] : rain), ...f.isobars.flatMap((b) => { const k = Math.floor(b.pts.length / 4) * 2, x = b.pts[k], y = b.pts[k + 1]; return [s("polyline", { points: xy(b.pts), fill: "none", stroke: "var(--ink2)", "stroke-width": b.p % 20 ? 0.8 : 1.6 }), x > 8 && x < m.w - 8 && y > 6 && y < m.h - 6 && s("text", { x, y: y + 2.5, "text-anchor": "middle", style: "font-size:7px;paint-order:stroke;stroke:var(--card);stroke-width:3px;fill:var(--ink2)" }, String(b.p))].filter(Boolean); }),
+        ...f.fronts?.flatMap(front) || [], ...f.centres.map(([k, x, y, p]) => s("text", { x, y, "text-anchor": "middle", style: `font-size:13px;font-weight:700;paint-order:stroke;stroke:var(--card);stroke-width:3px;fill:${k === "H" ? COL.cold : COL.warm}` }, `${k} ${p}`)));
+    };
+    let timer = null;
+    const play = h("button", { type: "button", onclick: () => { if (timer) return stop(); play.textContent = "Pause"; timer = setInterval(() => { if (!box.isConnected) return stop(); slide.value = (+slide.value + 1) % frames.length; show(); }, 250); } }, "Play");
+    const stop = () => { clearInterval(timer); timer = null; play.textContent = "Play"; };
+    slide.oninput = () => { stop(); show(); };
+    box.replaceChildren(s("svg", { viewBox: `0 0 ${m.w} ${m.h}`, role: "img", "aria-label": "Map of air pressure around here", style: "width:100%;display:block;background:var(--soft);border-radius:8px" },
+      s("path", { d: land, fill: "var(--edge)" }), m.coast.map((c) => s("polyline", { points: xy(c), fill: "none", stroke: "var(--ink2)", "stroke-width": 0.5, opacity: 0.6 })), layer, m.home && s("circle", { cx: m.home[0], cy: m.home[1], r: 3, fill: "var(--accent)", stroke: "var(--card)" })),
+      h("div", { class: "chips", style: "display:flex;align-items:center;gap:12px;margin:10px 0 0" }, play, slide, label),
+      h("p", { class: "small muted", style: "margin-top:6px" }, `Lines join places with the same pressure, in hPa: the closer together, the windier. Fronts (blue cold, red warm, purple barely moving) are estimated from the forecast, not drawn by a forecaster. ${m.radarLabel ? `The first picture has the rain radar on it (${m.radarLabel.toLowerCase()}).` : ""}`));
+    show();
+  }).catch(() => box.replaceChildren(h("p", { class: "muted" }, "The pressure map couldn't be loaded.")));
+  return box;
+}
 pages.rain = async () => {
   const d = await api("rain"), s0 = d.steps, end = d.until || d.at + 14400;
   const bars = (src) => s0.filter((x) => x[2] === src).map((x) => [x[0], x[1]]);
@@ -121,6 +157,7 @@ pages.rain = async () => {
       series: [{ name: "From the radar", color: C(1), type: "bar", step: 300, pts: bars("radar") }, { name: "From the forecast", color: C(7), type: "bar", step: 300, pts: bars("forecast") }] })),
     h("iframe", { class: "radar", src: "/radar.html", title: "Rain radar map" }),
     h("p", { class: "small muted", style: "margin-top:6px" }, "Pictures marked as an estimate are the latest radar moved along the way the rain is going. Showers can grow or fade on the way."),
+    section("Pressure map", pressureMap()),
   ];
 };
 
@@ -180,7 +217,7 @@ pages.forecast = async () => {
     const air = d.air && d.air.time.some((t) => t >= a && t <= b) && d.air, pollen = air && [["grass_pollen", "Grass", 6], ["birch_pollen", "Birch", 4], ["alder_pollen", "Alder", 2], ["mugwort_pollen", "Mugwort", 7]].filter(([k]) => air[k].some((v) => v > 1));
     const airPts = (k) => air.time.map((t, i) => [t, air[k][i]]);
     body.replaceChildren(
-      chips([[2, "2 days"], [5, "5 days"], [10, "10 days"]].concat(one ? [[one.d, dateOf(one.d).toLocaleDateString("en-GB", { weekday: "long" })]] : []), fView, pick, h("span", { class: "small muted" }, "or choose a day above")),
+      chips([[2, "2 days"], [5, "5 days"], [10, "10 days"], [14, "14 days"]].concat(one ? [[one.d, dateOf(one.d).toLocaleDateString("en-GB", { weekday: "long" })]] : []), fView, pick, h("span", { class: "small muted" }, "or choose a day above")),
       h("div", { class: "grid two" },
         timeChart({ ...base, title: "Temperature", sub: d.corrected ? `Corrected with your station's past and live readings${d.nudge ? `. It reads ${fix(Math.abs(d.nudge), 1)}° ${d.nudge > 0 ? "above" : "below"} the forecast now` : ""}` : "Not corrected yet: needs a week of station history", fmt: deg1, least: 6, height: 220, series: [
           { name: "Forecast", color: col.temp, step: 3600, pts: p("temp") }, { name: "Feels like", color: col.feels, step: 3600, pts: p("feels") },
@@ -199,7 +236,7 @@ pages.forecast = async () => {
   };
   draw();
   const days = d.activities[0]?.days || [], head = [["", 0], ...days.map((x, i) => [i === 0 ? "Today" : dateOf(x.d).toLocaleDateString("en-GB", { weekday: "short", day: "numeric" }), 0])];
-  return [section("Next ten days", list, h("p", { class: "small muted", style: "margin-top:6px" }, "The thin line shows where 80% of ECMWF's 51 alternative forecasts put the high. The upright mark is the normal high for the date.")),
+  return [section("Next 14 days", list, h("p", { class: "small muted", style: "margin-top:6px" }, d.source === "bright-sky" && "Open-Meteo isn't answering, so this is the backup forecast from Bright Sky. ", "Only two of the five models reach past a week, so treat later days as a rough guide. The thin line shows where 80% of ECMWF's 51 alternative forecasts put the high. The upright mark is the normal high for the date.")),
     section("Best times", h("div", { class: "card" }, table(head, d.activities.map((x) => h("tr", { class: "when" }, h("td", null, h("b", null, x.name), h("div", { class: "small muted" }, `${x.hours} hours`)),
       x.days.map((y) => h("td", null, h("span", { class: "tag " + y.rating }, y.rating[0].toUpperCase() + y.rating.slice(1)), y.score > 0 && h("div", { class: "small muted" }, `${hhmm(y.from)} to ${hhmm(y.to)}`)))))))),
     section("Hour by hour", body)];
@@ -210,6 +247,8 @@ let hRange = { days: 1, end: null }, hAir = "index";
 const AIR_VIEWS = {
   index: ["Index", "European index, the lower the better: under 40 is fair or better, over 60 is poor", [["european_aqi", "Index", 6]]],
   pollutants: ["Pollutants", "µg/m³", [["pm2_5", "PM2.5", 2], ["pm10", "PM10", 4], ["nitrogen_dioxide", "Nitrogen dioxide", 7], ["ozone", "Ozone", 1]]],
+  gases: ["Other gases and dust", "µg/m³", [["sulphur_dioxide", "Sulphur dioxide", 4], ["ammonia", "Ammonia", 6], ["nitrogen_monoxide", "Nitrogen monoxide", 7], ["dust", "Desert dust", 2]]],
+  co: ["Carbon monoxide", "µg/m³. Under 4,000 over a day is within the World Health Organization's guideline", [["carbon_monoxide", "Carbon monoxide", 5]]],
   pollen: ["Pollen", "Grains per m³", [["grass_pollen", "Grass", 6], ["birch_pollen", "Birch", 4], ["alder_pollen", "Alder", 2], ["mugwort_pollen", "Mugwort", 7], ["ragweed_pollen", "Ragweed", 5], ["olive_pollen", "Olive", 3]]],
 };
 /** Air quality and pollen for the chosen range. */
@@ -222,7 +261,7 @@ function airHistory(d, base, started) {
         series: keys.map(([k, name, c]) => ({ name, color: C(c), step: d.daily ? DAY : 3600, pts: d.time.map((t, i) => [t, d.values[k][i]]) })) }));
   };
   draw();
-  return section("Air quality and pollen", box, h("p", { class: "small muted", style: "margin-top:6px" }, `Modelled for your area, not measured by your station.${started(d.first)}`));
+  return section("Air quality and pollen", box, h("p", { class: "small muted", style: "margin-top:6px" }, `Modelled for your area, not measured by your station. `, h("a", { href: "#compare" }, "Compare it with real monitors nearby"), `.${started(d.first)}`));
 }
 /** Weather warnings seen in the chosen range. */
 function warningHistory(d, started) {
@@ -363,8 +402,61 @@ pages.accuracy = async () => {
   ];
 };
 
+// ---- Compare
+/** The nearest real air quality readings, for the Now page. */
+function measuredTile(m) {
+  const names = { pm2_5: "PM2.5", pm10: "PM10", nitrogen_dioxide: "NO₂", ozone: "Ozone" }, has = Object.entries(names).filter(([k]) => m?.[k]);
+  if (!has.length) return null;
+  const [k, name] = has[0], at = m[k];
+  return tile("Measured air quality", fix(at.value), `µg/m³ ${name}`, `${has.slice(1).map(([x, n]) => `${n} ${fix(m[x].value)}`).join(", ")}. Nearest monitor: ${at.site}, ${at.km} km away`, hhmm(at.at + 3600));
+}
+let cDays = 30, cAir = "pm2_5";
+pages.compare = async () => {
+  const d = await api("compare?days=" + cDays), site = Object.fromEntries(d.sites.map((s) => [s.id, s]));
+  const pick = chips([[7, "7 days"], [30, "30 days"], [90, "90 days"], [180, "180 days"]], cDays, (x) => { cDays = x; render(); });
+  if (!d.sites.length) return [pick, h("div", { class: "card" }, h("h3", null, "Nothing to compare with yet"), h("p", null, "Nearby airports, rain gauges and air monitors are looked up when this starts. Rain gauges are only covered in England, and air monitors in the UK."))];
+  const step = d.daily ? DAY : 3600, base = { from: d.from, to: Date.now() / 1000, group: "c", daily: d.daily }, p = (s, i) => s.map((x) => [x[0], x[i]]);
+  const main = site[d.main], ahead = d.forecast && `${d.forecast}, a day ahead`, off = (v, unit, n = 1) => (none(v) ? null : Math.abs(v) < 0.5 / 10 ** n ? "the same" : `${fix(Math.abs(v), n)}${unit} ${v > 0 ? "higher" : "lower"}`);
+  const W = Object.fromEntries(d.weather.map((x) => [x.key, x])), speed = (k, v) => (none(v) ? null : k === "wind" ? spd(v) : v), unitOf = (x) => (x.key === "wind" ? " " + UNITS[unit][1] : x.key === "temp" ? "°" : x.key === "rh" ? "%" : " hPa");
+  const chart = (k, title, sub, fmt, more = {}) => { const w = k === "wind" ? windy(W[k].series) : W[k].series; return timeChart({ ...base, title, sub, fmt, height: 240, ...more, series: [
+    { name: "Your station", color: C(2), width: 2.5, step, pts: p(w, 1) }, main && { name: main.name, color: C(7), width: 1.5, step, pts: p(w, 2) },
+    W[k].forecast && { name: ahead, color: C(1), width: 1.5, step, pts: p(w, 3) }].filter(Boolean) }); };
+  const wh = [["Your station against", 0], ["What", 0], ["Yours", 1], ["Theirs", 1], ["Yours is usually", 1], ["Typical gap", 1], ["Hours", 1]];
+  const row = (x, who, s) => { const u = unitOf(x), n = x.key === "rh" ? 0 : 1; return cells(wh, [who, x.name, fix(speed(x.key, s.mine), n) + u, fix(speed(x.key, s.theirs), n) + u, off(speed(x.key, s.bias), u, n), fix(speed(x.key, s.mae), n) + u, s.hours.toLocaleString("en-GB")]); };
+  const places = d.sites.filter((s) => s.kind === "weather"), rain = d.rain, share = rain.sites.map((s) => s.theirs > 5 ? (100 * s.mine) / s.theirs : null).filter((x) => !none(x)).sort((a, b) => a - b), mid = share[Math.floor(share.length / 2)];
+  const sums = []; const run = [];
+  for (const r of rain.series) { r.slice(1).forEach((v, i) => (run[i] = (run[i] || 0) + (v || 0))); sums.push([r[0], ...run]); }
+  const rh = [["Gauge", 0], ["Distance", 1], ["Yours", 1], ["Theirs", 1], ["Yours caught", 1], ["Hours", 1]], ah = [["Pollutant", 0], ["Monitor", 0], ["Latest", 1], ["Average measured", 1], ["Average modelled", 1], ["Typical gap", 1], ["Hours", 1]];
+  const NAME = { pm2_5: "PM2.5", pm10: "PM10", nitrogen_dioxide: "Nitrogen dioxide", ozone: "Ozone", nitrogen_monoxide: "Nitrogen monoxide", sulphur_dioxide: "Sulphur dioxide", carbon_monoxide: "Carbon monoxide" };
+  const airs = d.air.length ? d.air.find((x) => x.key === cAir) || d.air[0] : null, ug = (v) => (none(v) ? null : fix(v, 1));
+  const tf = W.temp.forecast, tm = main && W.temp.sites.find((s) => s.id === main.id);
+  return [pick,
+    h("div", { class: "grid tiles", style: "margin:0 0 14px" },
+      tf && tile("Forecast against your station", `±${fix(tf.mae, 1)}`, "°C", `${ahead}. It runs ${Math.abs(tf.bias) < 0.05 ? "true" : `${fix(Math.abs(tf.bias), 1)}° ${tf.bias > 0 ? "cold" : "warm"}`}`),
+      tm && tile(`Your station against ${main.name}`, `±${fix(tm.mae, 1)}`, "°C", `Yours is usually ${off(tm.bias, "°")}. ${main.km} km away`),
+      !none(mid) && tile("Rain your gauge caught", fix(mid), "%", "Of what the official gauges nearby measured in the same hours", mid < 70 ? "Low" : mid > 130 ? "High" : "Fair"),
+      airs && tile(`${NAME[airs.key]} measured`, fix(airs.now, 1), "µg/m³", `${site[airs.site].name}, ${site[airs.site].km} km away`, hhmm(airs.at + 3600))),
+    chart("temp", "Temperature", `Your station, the forecast made the day before, and a real reading elsewhere${main?.elevation != null ? ", moved to your height above the sea" : ""}`, deg1, { least: 5 }),
+    h("div", { class: "grid two", style: "margin-top:14px" },
+      sums.length > 0 && timeChart({ ...base, title: "Rain, running total", sub: "mm, counting only the hours that all of them have", fmt: mm, min: 0, least: 5, height: 240, series: [
+        { name: "Your station", color: C(2), width: 2.5, step, pts: p(sums, 1) }, ahead && { name: ahead, color: C(1), width: 1.5, step, pts: p(sums, 2) },
+        ...rain.columns.map((id, i) => ({ name: site[id].name, color: C([7, 4, 5][i]), width: 1.5, step, pts: p(sums, i + 3) }))].filter(Boolean) }),
+      chart("wind", "Wind", `Average, ${UNITS[unit][1]}. Airports are open ground at 10 m, so they are windier than a garden`, wind1, { min: 0, least: 4 }),
+      chart("pres", "Pressure", "hPa at sea level", num(1, " hPa"), { least: 4 }), chart("rh", "Humidity", "", pct, { max: 100, least: 20 })),
+    rain.sites.length > 0 && section("Rain gauges", h("div", { class: "card" }, table(rh, rain.sites.map((s) => cells(rh, [site[s.id].name, `${site[s.id].km} km`, mm(s.mine), mm(s.theirs), s.theirs > 5 ? pct((100 * s.mine) / s.theirs) : null, s.hours.toLocaleString("en-GB")]))),
+      h("p", { class: "small muted", style: "margin-top:8px" }, "Showers can miss one place and soak another, so look at a month or more. If yours stays well below all of them, it is sheltered or its rain sensor reads low."))),
+    section("Weather, in figures", h("div", { class: "card" }, table(wh, d.weather.flatMap((x) => [...(x.forecast ? [row(x, ahead, x.forecast)] : []), ...x.sites.map((s) => row(x, `${site[s.id].name}, ${site[s.id].km} km`, s))])),
+      places.some((s) => !s.round) && h("p", { class: "small muted", style: "margin-top:8px" }, `${places.filter((s) => !s.round).map((s) => s.name).join(" and ")} close at night, so those rows are mostly daytime.`))),
+    airs && section("Air quality, measured against modelled", chips(d.air.map((x) => [x.key, NAME[x.key]]), airs.key, (k) => { cAir = k; render(); }),
+      timeChart({ ...base, title: NAME[airs.key], sub: `µg/m³ at ${site[airs.site].name}, ${site[airs.site].km} km away, against the model for here`, fmt: num(1, " µg/m³"), min: 0, least: 10, height: 240, series: [{ name: "Measured", color: C(7), width: 2, step, pts: p(airs.series, 1) }, { name: "Modelled", color: C(1), width: 1.5, step, pts: p(airs.series, 2) }] }),
+      h("div", { class: "card", style: "margin-top:14px" }, table(ah, d.air.map((x) => cells(ah, [NAME[x.key], site[x.site].name, ug(x.now), ug(x.model?.theirs), ug(x.model?.mine), ug(x.model?.mae), x.model?.hours.toLocaleString("en-GB")]))),
+        h("p", { class: "small muted", style: "margin-top:8px" }, "µg/m³. Monitors beside roads read far more nitrogen than the model, which averages over about 10 km."))),
+    h("p", { class: "small muted", style: "margin-top:14px" }, "Airport readings from the Iowa Environmental Mesonet. Rain gauges: Environment Agency. Air monitors: © Crown copyright Defra via uk-air.defra.gov.uk. Both under the Open Government Licence. These are early figures and may be corrected."),
+  ];
+};
+
 // ---- Station
-const SOURCES = { warnings: "Met Office warnings", forecast: "Main forecast", models: "Five forecasters", nowcast: "Rain in the next hours", radar: "Rain radar", air: "Air quality and pollen", ensemble: "ECMWF's 51 alternatives", past: "Past forecasts, for scoring", climate: "Climate, 1991 to 2020", recent: "ERA5 for recent days", tempest_forecast: "Tempest's own forecast", gaps: "Missing minutes from Tempest" };
+const SOURCES = { warnings: "Met Office warnings", forecast: "Main forecast", models: "Five forecasters", nowcast: "Rain in the next hours", radar: "Rain radar", air: "Air quality and pollen", ensemble: "ECMWF's 51 alternatives", past: "Past forecasts, for scoring", climate: "Climate, 1991 to 2020", recent: "ERA5 for recent days", tempest_forecast: "Tempest's own forecast", gaps: "Missing minutes from Tempest", backup: "Backup forecast, if the main one is down", sites: "Which places are nearby", nearby: "Real measurements nearby" };
 pages.station = async () => {
   const d = await api("station"), v = d.device.voltage, sig = (x) => (none(x) ? "–" : x > -70 ? "Strong" : x > -85 ? "Fair" : "Weak"), up = (x) => (none(x) ? "–" : plural(Math.floor(x / 86400), "day"));
   const now = Date.now() / 1000, head = [["Source", 0], ["Last fetched", 0], ["State", 0]];
@@ -388,7 +480,7 @@ pages.station = async () => {
 };
 
 // ---- getting around
-const TABS = { now: "Now", rain: "Rain", forecast: "Forecast", history: "History", analysis: "Analysis", accuracy: "Accuracy", station: "Station" };
+const TABS = { now: "Now", rain: "Rain and pressure", forecast: "Forecast", history: "History", analysis: "Analysis", accuracy: "Accuracy", compare: "Compare", station: "Station" };
 const main = document.getElementById("main"), tabs = document.getElementById("tabs");
 const page = () => (location.hash.slice(1) in pages ? location.hash.slice(1) : "now");
 let drawn = null, turn = 0;
